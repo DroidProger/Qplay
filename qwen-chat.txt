@@ -1,0 +1,4343 @@
+### USER
+create lightweight golang service with web interface which must play audio from net links(like internet radio) and local folder or m3u files. do not use database. web interface must be adapted to phones
+service must:
+ -detect audio outputs and bluetooth audio devices on start and on command from web interface
+ -keep all settings and info in one .json file(
+ example of .json file stucture
+ {
+   "web_interface_port":1234,
+   "volume_level":20,
+   "current_source":1,
+   "sources":[
+        {
+          name:"",
+          path:""
+        }
+     ]
+ }
+ )
+web interface structure:
+-on top there must be panel with music player with "play/pause", "previous" and "next" buttons, sound volume level slider and below current source and output device, "previos" and "next" shoud appears if only local files choosen as sourse
+-in middle two scrolling panel:
+   left contain list of source links (name and below full link) and buttons "edit" and "delete" 70% of wigth
+   right contain list of output devices (name and type) 30% of width
+-on bottom there must be panel with two buttons "add source" and "refresh devices"
+when user clicks on:
+ source - change current source
+ output device - change output device, if it is bluetooth device appears dialoge to pair this device
+ "play/pause" - play audio from source by current device
+ "previos" - play previos file in folder or m3u file
+ "next" - play next file in folder or m3u file
+ "refresh devices" button - service must rescan audio devices, including bluetooth devices, add new to right scroll panel or remove those that are not detected
+ "add sources" button - appear dialoge where user input name and link of audio source
+ "edit" button - same dialoge but the name and link are already filled in
+ "delete" button - delete this source
+
+
+### ASSISTANT
+```go
+// go.mod
+module qplay
+
+go 1.21
+```
+
+```go
+// main.go
+// QPlay — lightweight audio player service with mobile-friendly web interface.
+//
+// Build:   go build -o qplay .
+// Run:     ./qplay
+// Open:    http://<host>:8080
+//
+// Requires: mpv (playback engine, must be in PATH).
+// Linux:    pactl (pipewire-pulse or pulseaudio-utils) for audio outputs,
+//           bluez (bluetoothctl) for bluetooth device detection & pairing.
+// Settings are stored in config.json next to the binary. No database is used.
+package main
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+//go:embed index.html
+var webFS embed.FS
+
+type Source struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type Config struct {
+	WebInterfacePort int      `json:"web_interface_port"`
+	VolumeLevel      int      `json:"volume_level"`
+	CurrentSource    int      `json:"current_source"`
+	OutputDevice     string   `json:"output_device"`
+	Sources          []Source `json:"sources"`
+}
+
+var (
+	cfgMu sync.Mutex
+	cfg   Config
+
+	devMu    sync.Mutex
+	devCache []Device
+
+	player = NewPlayer()
+)
+
+func configPath() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "config.json")
+	}
+	return "config.json"
+}
+
+// persistLocked writes config.json. Caller must hold cfgMu.
+func persistLocked() {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return
+	}
+	p := configPath()
+	if err := os.WriteFile(p+".tmp", data, 0o644); err == nil {
+		os.Rename(p+".tmp", p)
+	}
+}
+
+func loadConfig() {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	data, err := os.ReadFile(configPath())
+	if err != nil {
+		cfg = Config{
+			WebInterfacePort: 8080,
+			VolumeLevel:      40,
+			CurrentSource:    0,
+			OutputDevice:     "auto",
+			Sources:          []Source{},
+		}
+		persistLocked()
+		log.Printf("created new config file: %s", configPath())
+		return
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		log.Printf("config parse error: %v", err)
+	}
+	if cfg.WebInterfacePort <= 0 {
+		cfg.WebInterfacePort = 8080
+	}
+	cfg.VolumeLevel = clampVol(cfg.VolumeLevel)
+	if cfg.OutputDevice == "" {
+		cfg.OutputDevice = "auto"
+	}
+	if cfg.Sources == nil {
+		cfg.Sources = []Source{}
+	}
+	if cfg.CurrentSource < 0 || cfg.CurrentSource >= len(cfg.Sources) {
+		cfg.CurrentSource = 0
+	}
+}
+
+func clampVol(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func writeJSON(w http.ResponseWriter, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(v)
+}
+
+func decodeBody(r *http.Request) map[string]interface{} {
+	var m map[string]interface{}
+	defer r.Body.Close()
+	json.NewDecoder(r.Body).Decode(&m)
+	if m == nil {
+		m = map[string]interface{}{}
+	}
+	return m
+}
+
+func respond(w http.ResponseWriter, errMsg string) {
+	resp := currentState()
+	if errMsg != "" {
+		resp["error"] = errMsg
+	}
+	writeJSON(w, resp)
+}
+
+func currentState() map[string]interface{} {
+	cfgMu.Lock()
+	c := cfg
+	cfgMu.Unlock()
+	devMu.Lock()
+	devs := append([]Device(nil), devCache...)
+	devMu.Unlock()
+	if devs == nil {
+		devs = []Device{}
+	}
+	selLocal := false
+	if c.CurrentSource >= 0 && c.CurrentSource < len(c.Sources) {
+		selLocal = isLocalPath(c.Sources[c.CurrentSource].Path)
+	}
+	st := player.Status(c.CurrentSource, selLocal)
+	return map[string]interface{}{
+		"config":  c,
+		"devices": devs,
+		"player":  st,
+	}
+}
+
+func startPlayback() error {
+	cfgMu.Lock()
+	idx := cfg.CurrentSource
+	vol := cfg.VolumeLevel
+	dev := cfg.OutputDevice
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		return fmt.Errorf("no source selected — add one first")
+	}
+	src := cfg.Sources[idx]
+	cfgMu.Unlock()
+	if dev == "" {
+		dev = "auto"
+	}
+	return player.Start(idx, src, dev, vol)
+}
+
+/* ---------------- HTTP handlers ---------------- */
+
+func hState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, currentState())
+}
+
+func hPlayer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	action, _ := b["action"].(string)
+	errMsg := ""
+
+	cfgMu.Lock()
+	idx := cfg.CurrentSource
+	selLocal := false
+	if idx >= 0 && idx < len(cfg.Sources) {
+		selLocal = isLocalPath(cfg.Sources[idx].Path)
+	}
+	cfgMu.Unlock()
+	st := player.Status(idx, selLocal)
+
+	switch action {
+	case "toggle":
+		if st.Active {
+			if st.Paused {
+				player.Resume()
+			} else {
+				player.Pause()
+			}
+		} else if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	case "play":
+		if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	case "pause":
+		player.Pause()
+	case "next":
+		if err := player.Step(1); err != nil {
+			errMsg = err.Error()
+		}
+	case "prev":
+		if err := player.Step(-1); err != nil {
+			errMsg = err.Error()
+		}
+	default:
+		errMsg = "unknown action"
+	}
+	respond(w, errMsg)
+}
+
+func hVolume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	f, _ := b["level"].(float64)
+	lv := clampVol(int(f))
+	cfgMu.Lock()
+	cfg.VolumeLevel = lv
+	persistLocked()
+	cfgMu.Unlock()
+	if player.IsActive() {
+		player.SetVolume(lv)
+	}
+	respond(w, "")
+}
+
+func hSelectSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		respond(w, "invalid source index")
+		return
+	}
+	cfg.CurrentSource = idx
+	persistLocked()
+	cfgMu.Unlock()
+
+	errMsg := ""
+	if player.IsActive() { // already playing → switch to the new source
+		if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	}
+	respond(w, errMsg)
+}
+
+func hSaveSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	name, _ := b["name"].(string)
+	path, _ := b["path"].(string)
+	path = strings.TrimSpace(path)
+	if path == "" {
+		respond(w, "link / path is required")
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = path
+	}
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx >= 0 && idx < len(cfg.Sources) {
+		cfg.Sources[idx] = Source{Name: name, Path: path}
+	} else {
+		cfg.Sources = append(cfg.Sources, Source{Name: name, Path: path})
+		if cfg.CurrentSource < 0 || cfg.CurrentSource >= len(cfg.Sources) {
+			cfg.CurrentSource = len(cfg.Sources) - 1
+		}
+	}
+	persistLocked()
+	cfgMu.Unlock()
+	respond(w, "")
+}
+
+func hDeleteSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		respond(w, "invalid source index")
+		return
+	}
+	cfg.Sources = append(cfg.Sources[:idx], cfg.Sources[idx+1:]...)
+	if cfg.CurrentSource >= len(cfg.Sources) {
+		cfg.CurrentSource = 0
+	} else if cfg.CurrentSource > idx {
+		cfg.CurrentSource--
+	}
+	persistLocked()
+	cfgMu.Unlock()
+
+	if player.IsActive() && player.CurrentIndex() == idx {
+		player.Stop()
+	}
+	respond(w, "")
+}
+
+func hSelectDevice(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	name, _ := b["name"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		respond(w, "device name is required")
+		return
+	}
+	cfgMu.Lock()
+	cfg.OutputDevice = name
+	persistLocked()
+	cfgMu.Unlock()
+
+	errMsg := ""
+	if player.IsActive() {
+		if err := player.SetDevice(name); err != nil {
+			errMsg = "could not switch output device: " + err.Error()
+		}
+	}
+	respond(w, errMsg)
+}
+
+func hPairBluetooth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	mac, _ := b["mac"].(string)
+	mac = strings.TrimSpace(mac)
+	if mac == "" {
+		respond(w, "mac address is required")
+		return
+	}
+	errMsg := ""
+	if err := pairBluetooth(mac); err != nil {
+		errMsg = err.Error()
+	}
+	rescanDevices()
+
+	macUs := strings.ReplaceAll(mac, ":", "_")
+	found := ""
+	devMu.Lock()
+	for _, d := range devCache {
+		if d.Type == "bluetooth" && d.Connected && strings.Contains(d.Name, macUs) {
+			found = d.Name
+			break
+		}
+	}
+	devMu.Unlock()
+
+	if found != "" {
+		cfgMu.Lock()
+		cfg.OutputDevice = found
+		persistLocked()
+		cfgMu.Unlock()
+		if player.IsActive() {
+			player.SetDevice(found)
+		}
+		errMsg = ""
+	} else if errMsg == "" {
+		errMsg = "device paired, but audio sink not detected yet — try Refresh devices"
+	}
+	respond(w, errMsg)
+}
+
+func hRefreshDevices(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	rescanDevices()
+
+	cfgMu.Lock()
+	cur := cfg.OutputDevice
+	cfgMu.Unlock()
+	if cur != "" && cur != "auto" {
+		devMu.Lock()
+		exists := false
+		for _, d := range devCache {
+			if d.Name == cur {
+				exists = true
+				break
+			}
+		}
+		devMu.Unlock()
+		if !exists {
+			cfgMu.Lock()
+			cfg.OutputDevice = "auto"
+			persistLocked()
+			cfgMu.Unlock()
+			if player.IsActive() {
+				player.SetDevice("auto")
+			}
+		}
+	}
+	respond(w, "")
+}
+
+func main() {
+	loadConfig()
+	rescanDevices() // detect audio outputs & bluetooth devices on start
+
+	mux := http.NewServeMux()
+	mux.Handle("/", http.FileServer(http.FS(webFS)))
+	mux.HandleFunc("/api/state", hState)
+	mux.HandleFunc("/api/player", hPlayer)
+	mux.HandleFunc("/api/volume", hVolume)
+	mux.HandleFunc("/api/select-source", hSelectSource)
+	mux.HandleFunc("/api/save-source", hSaveSource)
+	mux.HandleFunc("/api/delete-source", hDeleteSource)
+	mux.HandleFunc("/api/select-device", hSelectDevice)
+	mux.HandleFunc("/api/pair-bluetooth", hPairBluetooth)
+	mux.HandleFunc("/api/refresh-devices", hRefreshDevices)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sig
+		player.Stop()
+		os.Exit(0)
+	}()
+
+	cfgMu.Lock()
+	port := cfg.WebInterfacePort
+	cfgMu.Unlock()
+	addr := fmt.Sprintf(":%d", port)
+	log.Printf("QPlay web interface: http://0.0.0.0%s", addr)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+```go
+// player.go
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var ipcSeq int64
+
+type Player struct {
+	mu    sync.Mutex
+	cmd   *exec.Cmd
+	sock  string
+	index int
+	local bool
+}
+
+type PlayerStatus struct {
+	Active  bool   `json:"active"`
+	Playing bool   `json:"playing"`
+	Paused  bool   `json:"paused"`
+	Title   string `json:"title"`
+	Pos     int    `json:"pos"`
+	Count   int    `json:"count"`
+	Local   bool   `json:"local"`
+	Index   int    `json:"index"`
+}
+
+func NewPlayer() *Player {
+	return &Player{
+		sock:  filepath.Join(os.TempDir(), fmt.Sprintf("qplay-mpv-%d.sock", os.Getpid())),
+		index: -1,
+	}
+}
+
+var audioExts = map[string]bool{
+	".mp3": true, ".flac": true, ".wav": true, ".ogg": true, ".oga": true,
+	".m4a": true, ".m4b": true, ".aac": true, ".opus": true, ".wma": true,
+	".mka": true, ".aiff": true, ".aif": true, ".ape": true, ".alac": true,
+}
+
+func isAudioFile(p string) bool {
+	return audioExts[strings.ToLower(filepath.Ext(p))]
+}
+
+func isLocalPath(path string) bool {
+	low := strings.ToLower(strings.TrimSpace(path))
+	for _, p := range []string{"http://", "https://", "rtsp://", "rtmp://", "mms://", "srt://", "udp://", "rtp://"} {
+		if strings.HasPrefix(low, p) {
+			return false
+		}
+	}
+	return true
+}
+
+// expandSource resolves a source path into mpv playlist entries.
+// Directories are scanned for audio files, .m3u/.m3u8 are handed to mpv directly.
+func expandSource(path string) ([]string, bool) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, true
+	}
+	if !isLocalPath(path) {
+		return []string{path}, false // network stream
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return []string{path}, true // let mpv report the error
+	}
+	if st.IsDir() {
+		var files []string
+		filepath.WalkDir(path, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil {
+				return nil
+			}
+			if !d.IsDir() && isAudioFile(p) {
+				files = append(files, p)
+			}
+			return nil
+		})
+		sort.Strings(files)
+		return files, true
+	}
+	return []string{path}, true // single file or m3u/m3u8 playlist
+}
+
+func (p *Player) Start(index int, src Source, device string, volume int) error {
+	entries, local := expandSource(src.Path)
+	if len(entries) == 0 {
+		return fmt.Errorf("no audio files found in %q", src.Path)
+	}
+	if _, err := exec.LookPath("mpv"); err != nil {
+		return fmt.Errorf("mpv is not installed or not in PATH")
+	}
+	if device == "" {
+		device = "auto"
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopLocked()
+	os.Remove(p.sock)
+
+	args := []string{
+		"--no-video",
+		"--really-quiet",
+		"--no-terminal",
+		"--input-ipc-server=" + p.sock,
+		"--audio-device=" + device,
+		"--volume=" + strconv.Itoa(clampVol(volume)),
+	}
+	args = append(args, entries...)
+
+	cmd := exec.Command("mpv", args...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start mpv: %v", err)
+	}
+	p.cmd = cmd
+	p.index = index
+	p.local = local
+
+	go func() {
+		cmd.Wait()
+		p.mu.Lock()
+		if p.cmd == cmd {
+			p.cmd = nil
+		}
+		p.mu.Unlock()
+	}()
+	return nil
+}
+
+// stopLocked kills mpv. Caller must hold p.mu.
+func (p *Player) stopLocked() {
+	if p.cmd != nil {
+		if p.cmd.Process != nil {
+			p.cmd.Process.Kill()
+		}
+		p.cmd = nil
+	}
+	os.Remove(p.sock)
+}
+
+func (p *Player) Stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopLocked()
+}
+
+func (p *Player) IsActive() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cmd != nil
+}
+
+func (p *Player) CurrentIndex() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cmd == nil {
+		return -1
+	}
+	return p.index
+}
+
+// ipc sends one command to mpv's JSON IPC socket and waits for the matching reply.
+func (p *Player) ipc(command ...interface{}) (map[string]interface{}, error) {
+	conn, err := net.DialTimeout("unix", p.sock, 700*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	id := atomic.AddInt64(&ipcSeq, 1)
+	raw, _ := json.Marshal(map[string]interface{}{"command": command, "request_id": id})
+	raw = append(raw, '\n')
+
+	conn.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Write(raw); err != nil {
+		return nil, err
+	}
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		var m map[string]interface{}
+		if json.Unmarshal(sc.Bytes(), &m) != nil {
+			continue
+		}
+		if rid, ok := m["request_id"].(float64); ok && int64(rid) == id {
+			return m, nil
+		}
+	}
+	return nil, fmt.Errorf("mpv ipc: no response")
+}
+
+func (p *Player) setProp(name string, value interface{}) error {
+	_, err := p.ipc("set_property", name, value)
+	return err
+}
+
+func (p *Player) getProp(name string) (interface{}, bool) {
+	resp, err := p.ipc("get_property", name)
+	if err != nil {
+		return nil, false
+	}
+	v, ok := resp["data"]
+	return v, ok
+}
+
+func (p *Player) Pause()            { p.setProp("pause", true) }
+func (p *Player) Resume()           { p.setProp("pause", false) }
+func (p *Player) SetVolume(v int)   { p.setProp("volume", clampVol(v)) }
+func (p *Player) SetDevice(n string) error { return p.setProp("audio-device", n) }
+
+func (p *Player) Step(delta int) error {
+	if !p.IsActive() {
+		return fmt.Errorf("player is not active")
+	}
+	if delta > 0 {
+		_, err := p.ipc("playlist-next")
+		return err
+	}
+	_, err := p.ipc("playlist-prev")
+	return err
+}
+
+func (p *Player) Status(selIndex int, selLocal bool) PlayerStatus {
+	p.mu.Lock()
+	active := p.cmd != nil
+	idx := p.index
+	local := p.local
+	p.mu.Unlock()
+
+	if !active {
+		return PlayerStatus{Index: selIndex, Local: selLocal}
+	}
+	st := PlayerStatus{Active: true, Playing: true, Index: idx, Local: local}
+	if v, ok := p.getProp("pause"); ok {
+		if b, ok2 := v.(bool); ok2 {
+			st.Paused = b
+			st.Playing = !b
+		}
+	}
+	if v, ok := p.getProp("media-title"); ok {
+		if s, ok2 := v.(string); ok2 {
+			st.Title = s
+		}
+	}
+	if v, ok := p.getProp("playlist-pos"); ok {
+		if f, ok2 := v.(float64); ok2 && f >= 0 {
+			st.Pos = int(f)
+		}
+	}
+	if v, ok := p.getProp("playlist-count"); ok {
+		if f, ok2 := v.(float64); ok2 {
+			st.Count = int(f)
+		}
+	}
+	return st
+}
+```
+
+```go
+// devices.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+type Device struct {
+	Name      string `json:"name"`      // mpv/pulseaudio sink name (or synthesized for unconnected BT)
+	Label     string `json:"label"`     // human readable name
+	Type      string `json:"type"`      // "system" | "bluetooth"
+	MAC       string `json:"mac"`       // bluetooth MAC when known
+	Connected bool   `json:"connected"` // bluetooth: audio sink currently exists
+}
+
+func runCmd(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+type pactlSink struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// detectDevices scans audio outputs (pactl sinks) and bluetooth audio devices.
+func detectDevices() []Device {
+	devs := []Device{{Name: "auto", Label: "System default", Type: "system", Connected: true}}
+	btSinks := map[string]bool{} // MAC_with_underscores -> sink exists
+
+	// PulseAudio / PipeWire sinks
+	if out, err := runCmd(5*time.Second, "pactl", "-f", "json", "list", "sinks"); err == nil && out != "" {
+		var sinks []pactlSink
+		if json.Unmarshal([]byte(out), &sinks) == nil {
+			for _, s := range sinks {
+				if s.Name == "" {
+					continue
+				}
+				isBT := strings.Contains(s.Name, "bluez")
+				label := s.Description
+				if label == "" {
+					label = s.Name
+				}
+				typ := "system"
+				mac := ""
+				if isBT {
+					typ = "bluetooth"
+					// sink names look like: bluez_sink.XX_XX_XX_XX_XX_XX.a2dp_sink
+					parts := strings.Split(s.Name, ".")
+					if len(parts) >= 2 {
+						btSinks[parts[1]] = true
+						mac = strings.ReplaceAll(parts[1], "_", ":")
+					}
+				}
+				devs = append(devs, Device{Name: s.Name, Label: label, Type: typ, MAC: mac, Connected: true})
+			}
+		}
+	}
+
+	// All paired/known bluetooth devices (including not-connected ones)
+	if out, err := runCmd(5*time.Second, "bluetoothctl", "devices"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "Device ") {
+				continue
+			}
+			rest := strings.TrimPrefix(line, "Device ")
+			sp := strings.SplitN(rest, " ", 2)
+			if len(sp) < 2 {
+				continue
+			}
+			mac, name := sp[0], sp[1]
+			macUs := strings.ReplaceAll(mac, ":", "_")
+			if btSinks[macUs] {
+				for i := range devs {
+					if devs[i].Type == "bluetooth" && strings.Contains(devs[i].Name, macUs) && devs[i].MAC == "" {
+						devs[i].MAC = mac
+					}
+				}
+				continue
+			}
+			devs = append(devs, Device{
+				Name:      "bluez_sink." + macUs + ".a2dp_sink",
+				Label:     name,
+				Type:      "bluetooth",
+				MAC:       mac,
+				Connected: false,
+			})
+		}
+	}
+	return devs
+}
+
+func rescanDevices() []Device {
+	devs := detectDevices()
+	devMu.Lock()
+	devCache = devs
+	devMu.Unlock()
+	return devs
+}
+
+// pairBluetooth pairs, trusts and connects a bluetooth audio device,
+// then waits for its audio sink to appear.
+func pairBluetooth(mac string) error {
+	runCmd(5*time.Second, "bluetoothctl", "power", "on")
+	runCmd(20*time.Second, "bluetoothctl", "pair", mac) // may already be paired — best effort
+	runCmd(5*time.Second, "bluetoothctl", "trust", mac)
+	if out, err := runCmd(20*time.Second, "bluetoothctl", "connect", mac); err != nil {
+		return fmt.Errorf("bluetooth connect failed: %v (%s)", err, out)
+	}
+	macUs := strings.ReplaceAll(mac, ":", "_")
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if out, err := runCmd(3*time.Second, "pactl", "-f", "json", "list", "sinks"); err == nil && strings.Contains(out, macUs) {
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return fmt.Errorf("device connected, but audio sink did not appear yet")
+}
+```
+
+```html
+<!-- index.html (embedded into the Go binary via go:embed) -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"/>
+<meta name="theme-color" content="#0e1015"/>
+<title>QPlay — Audio Player</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/400.css"/>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/500.css"/>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/700.css"/>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+:root{
+  --bg:#0e1015;--panel:#171a23;--panel2:#1d212d;--border:#272c3a;
+  --text:#e9ebf3;--muted:#8a90a5;--accent:#7c6cf0;--accent-soft:rgba(124,108,240,.14);
+  --green:#3ddc84;--danger:#ff5d73;--radius:14px;
+}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;overflow:hidden}
+#app{height:100dvh;display:flex;flex-direction:column;gap:10px;
+  padding:calc(10px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));}
+
+/* ===== top player panel ===== */
+.player{background:linear-gradient(160deg,#1c2030,#151824);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;flex-shrink:0}
+.np{display:flex;align-items:center;gap:12px;margin-bottom:8px}
+.np-disc{width:44px;height:44px;border-radius:50%;background:radial-gradient(circle at center,#2a2f3f 0 20%,#10131b 21% 100%);border:2px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:17px;flex-shrink:0}
+.np-disc.spinning{animation:spin 5s linear infinite;border-color:var(--accent)}
+.np-info{min-width:0;flex:1}
+.np-title{font-weight:700;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.np-sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.controls{display:flex;align-items:center;justify-content:center;gap:18px;margin:8px 0 12px}
+.ctl{width:48px;height:48px;border-radius:50%;border:1px solid var(--border);background:var(--panel2);color:var(--text);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:transform .12s}
+.ctl:active{transform:scale(.92)}
+.ctl svg{width:22px;height:22px;fill:currentColor}
+.ctl.main{width:62px;height:62px;background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;box-shadow:0 6px 18px rgba(124,108,240,.35)}
+.ctl.main svg{width:28px;height:28px}
+.ctl.hidden{display:none}
+.vol{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.vol>svg{width:20px;height:20px;fill:var(--muted);flex-shrink:0}
+.vol input[type=range]{flex:1;-webkit-appearance:none;appearance:none;height:6px;border-radius:3px;background:linear-gradient(to right,var(--accent) var(--fill,40%),#2c3140 var(--fill,40%));outline:none}
+.vol input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#fff;border:3px solid var(--accent);cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+.vol input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#fff;border:3px solid var(--accent);cursor:pointer}
+.vol-val{font-size:12px;color:var(--muted);width:38px;text-align:right;flex-shrink:0}
+.meta{display:flex;gap:8px}
+.chip{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:7px 10px;display:flex;flex-direction:column;gap:2px}
+.chip-label{font-size:9.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+.chip-value{font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ===== middle panels ===== */
+.panels{flex:1;display:flex;gap:10px;min-height:0}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.panel.sources{flex:7 1 0}   /* 70% */
+.panel.devices{flex:3 1 0}   /* 30% */
+.panel-head{padding:10px 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border-bottom:1px solid var(--border);flex-shrink:0;display:flex;justify-content:space-between;align-items:center}
+.panel-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:8px}
+.empty{color:var(--muted);font-size:13px;text-align:center;padding:24px 10px;line-height:1.6}
+
+.src-item{display:flex;align-items:center;gap:8px;padding:10px;border-radius:10px;cursor:pointer;border:1px solid transparent;margin-bottom:6px;background:var(--panel2);transition:border-color .15s}
+.src-item:active{transform:scale(.99)}
+.src-item.active{border-color:var(--accent);background:var(--accent-soft)}
+.src-info{flex:1;min-width:0}
+.src-name{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
+.src-path{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
+.src-actions{display:flex;gap:6px;flex-shrink:0}
+.icon-btn{width:34px;height:34px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--muted);display:flex;align-items:center;justify-content:center;cursor:pointer}
+.icon-btn svg{width:15px;height:15px;fill:currentColor}
+.icon-btn.edit:active{color:var(--accent);border-color:var(--accent)}
+.icon-btn.del:active{color:var(--danger);border-color:var(--danger)}
+
+.badge{font-size:8.5px;padding:2px 6px;border-radius:6px;background:#2a2f3f;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.04em;flex-shrink:0}
+.badge.bt{background:rgba(61,156,255,.15);color:#5db2ff}
+.badge.live{background:rgba(61,220,132,.15);color:var(--green)}
+.badge.off{background:rgba(255,93,115,.12);color:var(--danger)}
+
+.dev-item{padding:10px;border-radius:10px;cursor:pointer;border:1px solid transparent;background:var(--panel2);margin-bottom:6px}
+.dev-item:active{transform:scale(.99)}
+.dev-item.active{border-color:var(--accent);background:var(--accent-soft)}
+.dev-name{font-size:12.5px;font-weight:600;line-height:1.35;word-break:break-word}
+.dev-type{display:flex;gap:5px;margin-top:6px;align-items:center;flex-wrap:wrap}
+
+/* ===== bottom bar ===== */
+.bottom{display:flex;gap:10px;flex-shrink:0}
+.bottom-btn{flex:1;height:50px;border-radius:12px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;transition:transform .12s}
+.bottom-btn:active{transform:scale(.97)}
+.bottom-btn.primary{background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;box-shadow:0 4px 14px rgba(124,108,240,.3)}
+.spin{animation:spin 1s linear infinite;display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* ===== modals ===== */
+.overlay{position:fixed;inset:0;background:rgba(5,7,12,.65);backdrop-filter:blur(4px);display:flex;align-items:flex-end;justify-content:center;z-index:50;opacity:0;pointer-events:none;transition:opacity .2s}
+.overlay.open{opacity:1;pointer-events:auto}
+.modal{width:100%;max-width:480px;background:var(--panel);border:1px solid var(--border);border-radius:18px 18px 0 0;padding:20px 18px calc(20px + env(safe-area-inset-bottom));transform:translateY(30px);transition:transform .25s}
+.overlay.open .modal{transform:translateY(0)}
+@media(min-width:600px){.overlay{align-items:center}.modal{border-radius:18px}}
+.modal h3{font-size:17px;margin-bottom:6px}
+.modal label{display:block;font-size:12px;color:var(--muted);margin:12px 0 6px;font-weight:500}
+.modal input{width:100%;background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:12px;color:var(--text);font-size:15px;font-family:inherit;outline:none}
+.modal input:focus{border-color:var(--accent)}
+.modal-actions{display:flex;gap:10px;margin-top:20px}
+.btn{flex:1;height:46px;border-radius:10px;font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;border:1px solid var(--border)}
+.btn.ghost{background:transparent;color:var(--muted)}
+.btn.solid{background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;color:#fff}
+.btn.danger{background:var(--danger);border:none;color:#fff}
+.btn:disabled{opacity:.5}
+.modal p{font-size:14px;color:var(--muted);line-height:1.55;margin-top:6px}
+.modal p b{color:var(--text)}
+
+/* ===== toast ===== */
+#toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:#232838;border:1px solid var(--border);color:var(--text);padding:10px 18px;border-radius:12px;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:100;max-width:90vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+#toast.err{border-color:var(--danger);color:#ffb3bd}
+
+@media(max-width:420px){
+  .ctl{width:42px;height:42px}.ctl.main{width:54px;height:54px}
+  .src-name{font-size:13px}.src-path{font-size:10.5px}
+  .bottom-btn{font-size:13px;height:46px}
+  .chip-value{font-size:11.5px}
+  .icon-btn{width:30px;height:30px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <!-- TOP: player panel -->
+  <header class="player">
+    <div class="np">
+      <div class="np-disc" id="npDisc">🎵</div>
+      <div class="np-info">
+        <div class="np-title" id="npTitle">Not playing</div>
+        <div class="np-sub" id="npSub">Select a source below</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button class="ctl" id="btnPrev" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2.2v12H6zm4 6 8.5 6V6z"/></svg></button>
+      <button class="ctl main" id="btnPlay" aria-label="Play/Pause"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg></button>
+      <button class="ctl" id="btnNext" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M15.8 6H18v12h-2.2zM5.5 18 14 12 5.5 6z"/></svg></button>
+    </div>
+    <div class="vol">
+      <svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 4.5v-15L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1c3.4.8 6 3.9 6 7.7s-2.6 6.9-6 7.7v2.1c4.6-.8 8-4.8 8-9.8s-3.4-9-8-9.8z"/></svg>
+      <input type="range" id="volSlider" min="0" max="100" value="40"/>
+      <span class="vol-val" id="volVal">40%</span>
+    </div>
+    <div class="meta">
+      <div class="chip"><span class="chip-label">Source</span><span class="chip-value" id="chipSource">—</span></div>
+      <div class="chip"><span class="chip-label">Output device</span><span class="chip-value" id="chipDevice">—</span></div>
+    </div>
+  </header>
+
+  <!-- MIDDLE: sources (70%) + output devices (30%) -->
+  <main class="panels">
+    <section class="panel sources">
+      <div class="panel-head"><span>Sources</span><span id="srcCount">0</span></div>
+      <div class="panel-body" id="srcList"></div>
+    </section>
+    <section class="panel devices">
+      <div class="panel-head"><span>Outputs</span><span id="devCount">0</span></div>
+      <div class="panel-body" id="devList"></div>
+    </section>
+  </main>
+
+  <!-- BOTTOM: actions -->
+  <footer class="bottom">
+    <button class="bottom-btn primary" id="btnAddSource">＋ Add source</button>
+    <button class="bottom-btn" id="btnRefresh">⟳ Refresh devices</button>
+  </footer>
+</div>
+
+<!-- add/edit source modal -->
+<div class="overlay" id="srcModal">
+  <div class="modal">
+    <h3 id="srcModalTitle">Add source</h3>
+    <label for="srcName">Name</label>
+    <input id="srcName" type="text" placeholder="e.g. Lounge FM" autocomplete="off"/>
+    <label for="srcPath">Link or local path (stream URL, folder, .m3u file)</label>
+    <input id="srcPath" type="text" placeholder="https://stream.example.com/radio  •  /home/user/Music  •  /music/list.m3u" autocomplete="off"/>
+    <div class="modal-actions">
+      <button class="btn ghost" id="srcCancel">Cancel</button>
+      <button class="btn solid" id="srcSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- bluetooth pairing modal -->
+<div class="overlay" id="pairModal">
+  <div class="modal">
+    <h3>Bluetooth device</h3>
+    <p>Device <b id="pairName"></b> is not connected. Pair and connect it now?</p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="pairCancel">Cancel</button>
+      <button class="btn solid" id="pairBtn">Pair &amp; connect</button>
+    </div>
+  </div>
+</div>
+
+<!-- delete confirm modal -->
+<div class="overlay" id="confirmModal">
+  <div class="modal">
+    <h3>Delete source</h3>
+    <p id="confirmText"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="confirmNo">Cancel</button>
+      <button class="btn danger" id="confirmYes">Delete</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = null, volLock = false, editIndex = -1, pairDev = null, delIndex = -1;
+
+const ICON = {
+  play : '<svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><path d="M6.5 5h3.5v14H6.5zM14 5h3.5v14H14z"/></svg>',
+  edit : '<svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>',
+  del  : '<svg viewBox="0 0 24 24"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>'
+};
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function isLocal(p){return !/^(https?|rtsp|rtmp|mms|srt|udp|rtp):\/\//i.test(String(p||'').trim());}
+function currentSource(){const c=state.config;return (c.sources||[])[c.current_source]||null;}
+function deviceLabel(name){const d=(state.devices||[]).find(x=>x.name===name);return d?d.label:(!name||name==='auto'?'System default':name);}
+
+let toastT;
+function toast(msg,isErr){const t=$('toast');t.textContent=msg;t.className=isErr?'show err':'show';clearTimeout(toastT);toastT=setTimeout(()=>{t.className='';},2800);}
+
+async function post(url,body){
+  try{
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+    const j=await r.json();
+    if(j&&j.config){state=j;render();}
+    if(j&&j.error)toast(j.error,true);
+    return j||{};
+  }catch(e){toast('Server connection error',true);return{};}
+}
+async function refresh(){
+  try{const r=await fetch('/api/state');state=await r.json();render();}catch(e){}
+}
+
+/* ---------- rendering ---------- */
+function render(){
+  if(!state||!state.config)return;
+  const p=state.player||{},c=state.config,src=currentSource();
+
+  $('npTitle').textContent = p.title || (src?src.name:'Nothing selected');
+  let sub='Not playing';
+  if(p.active){
+    sub = p.paused?'Paused':'Playing';
+    if(p.local&&p.count>1) sub += ' · track '+(p.pos+1)+'/'+p.count;
+    if(src) sub += ' · '+src.name;
+  }else if(src){
+    sub = isLocal(src.path)?'Local source · press play':'Stream · press play';
+  }
+  $('npSub').textContent = sub;
+
+  $('btnPlay').innerHTML = (p.active&&!p.paused)?ICON.pause:ICON.play;
+  $('npDisc').classList.toggle('spinning',!!(p.active&&!p.paused));
+  $('btnPrev').classList.toggle('hidden',!p.local);
+  $('btnNext').classList.toggle('hidden',!p.local);
+
+  if(!volLock){
+    $('volSlider').value=c.volume_level;
+    $('volSlider').style.setProperty('--fill',c.volume_level+'%');
+  }
+  $('volVal').textContent=c.volume_level+'%';
+
+  $('chipSource').textContent = src?src.name:'—';
+  $('chipDevice').textContent = deviceLabel(c.output_device||'auto');
+
+  renderSources();
+  renderDevices();
+}
+
+function renderSources(){
+  const el=$('srcList'),c=state.config,list=c.sources||[];
+  $('srcCount').textContent=list.length;
+  if(!list.length){el.innerHTML='<div class="empty">No sources yet.<br/>Tap “＋ Add source” below.</div>';return;}
+  el.innerHTML=list.map((s,i)=>{
+    const active=i===c.current_source;
+    const onAir=active&&state.player&&state.player.active;
+    let badge='<span class="badge">'+(isLocal(s.path)?'local':'stream')+'</span>';
+    if(onAir)badge='<span class="badge live">● on air</span>';
+    return '<div class="src-item'+(active?' active':'')+'" data-i="'+i+'">'+
+      '<div class="src-info">'+
+        '<div class="src-name">'+esc(s.name||'(unnamed)')+' '+badge+'</div>'+
+        '<div class="src-path" title="'+esc(s.path)+'">'+esc(s.path)+'</div>'+
+      '</div>'+
+      '<div class="src-actions">'+
+        '<button class="icon-btn edit" data-act="edit" aria-label="Edit">'+ICON.edit+'</button>'+
+        '<button class="icon-btn del" data-act="del" aria-label="Delete">'+ICON.del+'</button>'+
+      '</div></div>';
+  }).join('');
+}
+
+function renderDevices(){
+  const el=$('devList'),devs=state.devices||[];
+  $('devCount').textContent=devs.length;
+  if(!devs.length){el.innerHTML='<div class="empty">No output devices detected.</div>';return;}
+  const cur=state.config.output_device||'auto';
+  el.innerHTML=devs.map((d,i)=>{
+    let badges='<span class="badge'+(d.type==='bluetooth'?' bt':'')+'">'+(d.type==='bluetooth'?'Bluetooth':'System')+'</span>';
+    if(d.type==='bluetooth'){
+      badges+=d.connected?'<span class="badge live">connected</span>':'<span class="badge off">not connected</span>';
+    }
+    return '<div class="dev-item'+(d.name===cur?' active':'')+'" data-i="'+i+'">'+
+      '<div class="dev-name">'+esc(d.label)+'</div>'+
+      '<div class="dev-type">'+badges+'</div></div>';
+  }).join('');
+}
+
+/* ---------- interactions ---------- */
+$('srcList').addEventListener('click',e=>{
+  const btn=e.target.closest('[data-act]');
+  const item=e.target.closest('.src-item');
+  if(!item)return;
+  const i=+item.dataset.i;
+  if(btn&&btn.dataset.act==='edit'){openSourceModal(i);return;}
+  if(btn&&btn.dataset.act==='del'){confirmDelete(i);return;}
+  post('/api/select-source',{index:i});
+});
+
+$('devList').addEventListener('click',e=>{
+  const item=e.target.closest('.dev-item');
+  if(!item)return;
+  const d=(state.devices||[])[+item.dataset.i];
+  if(!d)return;
+  if(d.type==='bluetooth'&&!d.connected){openPairModal(d);return;}
+  post('/api/select-device',{name:d.name});
+});
+
+$('btnPlay').onclick =()=>post('/api/player',{action:'toggle'});
+$('btnPrev').onclick =()=>post('/api/player',{action:'prev'});
+$('btnNext').onclick =()=>post('/api/player',{action:'next'});
+
+const vol=$('volSlider');
+vol.addEventListener('input',()=>{
+  volLock=true;
+  vol.style.setProperty('--fill',vol.value+'%');
+  $('volVal').textContent=vol.value+'%';
+});
+vol.addEventListener('change',async()=>{
+  await post('/api/volume',{level:+vol.value});
+  volLock=false;
+});
+
+$('btnRefresh').onclick=async()=>{
+  const b=$('btnRefresh');
+  b.innerHTML='<span class="spin">⟳</span> Scanning…';
+  b.disabled=true;
+  await post('/api/refresh-devices',{});
+  b.disabled=false;
+  b.innerHTML='⟳ Refresh devices';
+  toast('Audio devices updated');
+};
+
+/* add / edit source modal */
+function openSourceModal(i){
+  editIndex=(i==null?-1:i);
+  $('srcModalTitle').textContent=editIndex>=0?'Edit source':'Add source';
+  if(editIndex>=0){
+    const s=state.config.sources[editIndex];
+    $('srcName').value=s.name||'';
+    $('srcPath').value=s.path||'';
+  }else{
+    $('srcName').value='';$('srcPath').value='';
+  }
+  $('srcModal').classList.add('open');
+  setTimeout(()=>$('srcName').focus(),250);
+}
+$('btnAddSource').onclick=()=>openSourceModal(null);
+$('srcCancel').onclick=()=>$('srcModal').classList.remove('open');
+$('srcSave').onclick=async()=>{
+  const name=$('srcName').value.trim(),path=$('srcPath').value.trim();
+  if(!path){toast('Enter a link or local path',true);return;}
+  const r=await post('/api/save-source',{index:editIndex,name:name||path,path:path});
+  if(!r.error)$('srcModal').classList.remove('open');
+};
+
+/* bluetooth pair modal */
+function openPairModal(d){
+  pairDev=d;
+  $('pairName').textContent=d.label+' ('+d.mac+')';
+  const b=$('pairBtn');
+  b.disabled=false;b.textContent='Pair & connect';
+  $('pairModal').classList.add('open');
+}
+$('pairCancel').onclick=()=>$('pairModal').classList.remove('open');
+$('pairBtn').onclick=async()=>{
+  const b=$('pairBtn');
+  b.disabled=true;b.innerHTML='<span class="spin">⟳</span> Pairing…';
+  const r=await post('/api/pair-bluetooth',{mac:pairDev.mac});
+  $('pairModal').classList.remove('open');
+  if(!r.error)toast('Bluetooth device connected');
+};
+
+/* delete confirm modal */
+function confirmDelete(i){
+  delIndex=i;
+  const s=state.config.sources[i];
+  $('confirmText').innerHTML='Delete source <b>'+esc(s.name||s.path)+'</b>?';
+  $('confirmModal').classList.add('open');
+}
+$('confirmNo').onclick=()=>$('confirmModal').classList.remove('open');
+$('confirmYes').onclick=()=>{
+  $('confirmModal').classList.remove('open');
+  post('/api/delete-source',{index:delIndex});
+};
+
+/* close modals on overlay click / ESC */
+document.querySelectorAll('.overlay').forEach(o=>o.addEventListener('click',e=>{if(e.target===o)o.classList.remove('open');}));
+document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.overlay.open').forEach(o=>o.classList.remove('open'));});
+
+refresh();
+setInterval(refresh,1500);
+</script>
+</body>
+</html>
+```
+
+### USER
+ module devices.go shows only paired/known bluetooth devices. Create ability for scanning and adding unknown bluetooth devices
+
+
+### ASSISTANT
+```go
+// devices.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Device struct {
+	Name      string `json:"name"`      // mpv/pulseaudio sink name (or synthesized for unconnected BT)
+	Label     string `json:"label"`     // human readable name
+	Type      string `json:"type"`      // "system" | "bluetooth"
+	MAC       string `json:"mac"`       // bluetooth MAC when known
+	Connected bool   `json:"connected"` // bluetooth: audio sink currently exists
+	Paired    bool   `json:"paired"`    // bluetooth: already paired (false = discovered by scan, needs pairing)
+}
+
+var scanMu sync.Mutex // only one bluetooth discovery at a time
+
+func runCmd(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// parseBTDeviceLines parses bluetoothctl output lines like:
+//
+//	Device AA:BB:CC:DD:EE:FF Some Name
+//	[NEW] Device AA:BB:CC:DD:EE:FF Some Name
+//
+// and returns mac -> name.
+func parseBTDeviceLines(out string) map[string]string {
+	res := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if idx := strings.Index(line, "Device "); idx >= 0 {
+			line = line[idx+len("Device "):]
+		}
+		sp := strings.SplitN(line, " ", 2)
+		if len(sp) < 2 {
+			continue
+		}
+		mac := sp[0]
+		if len(mac) != 17 || strings.Count(mac, ":") != 5 {
+			continue
+		}
+		res[mac] = strings.TrimSpace(sp[1])
+	}
+	return res
+}
+
+// pairedBluetoothMacs returns the set of currently paired MAC addresses.
+func pairedBluetoothMacs() map[string]bool {
+	paired := map[string]bool{}
+	if out, err := runCmd(5*time.Second, "bluetoothctl", "devices", "Paired"); err == nil {
+		for mac := range parseBTDeviceLines(out) {
+			paired[mac] = true
+		}
+	}
+	if len(paired) == 0 {
+		// older bluez versions use "paired-devices"
+		if out, err := runCmd(5*time.Second, "bluetoothctl", "paired-devices"); err == nil {
+			for mac := range parseBTDeviceLines(out) {
+				paired[mac] = true
+			}
+		}
+	}
+	return paired
+}
+
+type pactlSink struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// detectDevices scans audio outputs (pactl sinks) and bluetooth audio devices
+// (paired ones AND unknown ones previously discovered by scanBluetooth).
+func detectDevices() []Device {
+	devs := []Device{{Name: "auto", Label: "System default", Type: "system", Connected: true, Paired: true}}
+	btSinks := map[string]bool{} // MAC_with_underscores -> sink exists
+
+	// PulseAudio / PipeWire sinks
+	if out, err := runCmd(5*time.Second, "pactl", "-f", "json", "list", "sinks"); err == nil && out != "" {
+		var sinks []pactlSink
+		if json.Unmarshal([]byte(out), &sinks) == nil {
+			for _, s := range sinks {
+				if s.Name == "" {
+					continue
+				}
+				isBT := strings.Contains(s.Name, "bluez")
+				label := s.Description
+				if label == "" {
+					label = s.Name
+				}
+				typ := "system"
+				mac := ""
+				if isBT {
+					typ = "bluetooth"
+					// sink names look like: bluez_sink.XX_XX_XX_XX_XX_XX.a2dp_sink
+					parts := strings.Split(s.Name, ".")
+					if len(parts) >= 2 {
+						btSinks[parts[1]] = true
+						mac = strings.ReplaceAll(parts[1], "_", ":")
+					}
+				}
+				devs = append(devs, Device{Name: s.Name, Label: label, Type: typ, MAC: mac, Connected: true, Paired: true})
+			}
+		}
+	}
+
+	// All known bluetooth devices: paired + cached/discovered by scan
+	paired := pairedBluetoothMacs()
+	if out, err := runCmd(5*time.Second, "bluetoothctl", "devices"); err == nil {
+		for mac, name := range parseBTDeviceLines(out) {
+			macUs := strings.ReplaceAll(mac, ":", "_")
+			if btSinks[macUs] {
+				// sink already listed — enrich it with MAC / paired flag
+				for i := range devs {
+					if devs[i].Type == "bluetooth" && strings.Contains(devs[i].Name, macUs) {
+						if devs[i].MAC == "" {
+							devs[i].MAC = mac
+						}
+						devs[i].Paired = true
+					}
+				}
+				continue
+			}
+			devs = append(devs, Device{
+				Name:      "bluez_sink." + macUs + ".a2dp_sink",
+				Label:     name,
+				Type:      "bluetooth",
+				MAC:       mac,
+				Connected: false,
+				Paired:    paired[mac],
+			})
+		}
+	}
+
+	// stable, readable order: system sinks first, then bluetooth, alphabetical
+	tail := devs[1:]
+	sort.SliceStable(tail, func(i, j int) bool {
+		if tail[i].Type != tail[j].Type {
+			return tail[i].Type == "system"
+		}
+		return tail[i].Label < tail[j].Label
+	})
+	return devs
+}
+
+func rescanDevices() []Device {
+	devs := detectDevices()
+	devMu.Lock()
+	devCache = devs
+	devMu.Unlock()
+	return devs
+}
+
+// scanBluetooth runs BLE/classic discovery so that UNKNOWN nearby devices
+// appear in the device list. Discovered devices become "known" for bluez
+// and can then be paired via pairBluetooth().
+func scanBluetooth(seconds int) error {
+	if !scanMu.TryLock() {
+		return fmt.Errorf("bluetooth scan is already in progress")
+	}
+	defer scanMu.Unlock()
+
+	if _, err := exec.LookPath("bluetoothctl"); err != nil {
+		return fmt.Errorf("bluetoothctl not found — install bluez")
+	}
+	if seconds < 3 {
+		seconds = 3
+	}
+	if seconds > 30 {
+		seconds = 30
+	}
+
+	runCmd(5*time.Second, "bluetoothctl", "power", "on")
+
+	// Preferred: one-shot timed scan (bluez >= 5.55):
+	//   bluetoothctl --timeout N scan on
+	start := time.Now()
+	_, err := runCmd(time.Duration(seconds+8)*time.Second, "bluetoothctl", "--timeout", strconv.Itoa(seconds), "scan", "on")
+	if err == nil || time.Since(start) >= time.Duration(seconds)*time.Second/2 {
+		// scan actually ran for (at least) the discovery window — success
+		return nil
+	}
+
+	// Fallback for older bluez: start discovery, wait, stop it.
+	if _, err := runCmd(5*time.Second, "bluetoothctl", "scan", "on"); err != nil {
+		return fmt.Errorf("bluetooth scan failed: %v", err)
+	}
+	time.Sleep(time.Duration(seconds) * time.Second)
+	runCmd(5*time.Second, "bluetoothctl", "scan", "off")
+	return nil
+}
+
+// pairBluetooth pairs, trusts and connects a bluetooth audio device
+// (works for both already-paired and freshly discovered unknown devices),
+// then waits for its audio sink to appear.
+func pairBluetooth(mac string) error {
+	if _, err := exec.LookPath("bluetoothctl"); err != nil {
+		return fmt.Errorf("bluetoothctl not found — install bluez")
+	}
+	runCmd(5*time.Second, "bluetoothctl", "power", "on")
+	runCmd(25*time.Second, "bluetoothctl", "pair", mac) // may already be paired — best effort
+	runCmd(5*time.Second, "bluetoothctl", "trust", mac)
+	if out, err := runCmd(20*time.Second, "bluetoothctl", "connect", mac); err != nil {
+		return fmt.Errorf("bluetooth connect failed: %v (%s)", err, out)
+	}
+	macUs := strings.ReplaceAll(mac, ":", "_")
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if out, err := runCmd(3*time.Second, "pactl", "-f", "json", "list", "sinks"); err == nil && strings.Contains(out, macUs) {
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return fmt.Errorf("device connected, but audio sink did not appear yet")
+}
+```
+
+```go
+// main.go
+// QPlay — lightweight audio player service with mobile-friendly web interface.
+//
+// Build:   go build -o qplay .
+// Run:     ./qplay
+// Open:    http://<host>:8080
+//
+// Requires: mpv (playback engine, must be in PATH).
+// Linux:    pactl (pipewire-pulse or pulseaudio-utils) for audio outputs,
+//           bluez (bluetoothctl) for bluetooth detection, scanning & pairing.
+// Settings are stored in config.json next to the binary. No database is used.
+package main
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+//go:embed index.html
+var webFS embed.FS
+
+type Source struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type Config struct {
+	WebInterfacePort int      `json:"web_interface_port"`
+	VolumeLevel      int      `json:"volume_level"`
+	CurrentSource    int      `json:"current_source"`
+	OutputDevice     string   `json:"output_device"`
+	Sources          []Source `json:"sources"`
+}
+
+var (
+	cfgMu sync.Mutex
+	cfg   Config
+
+	devMu    sync.Mutex
+	devCache []Device
+
+	player = NewPlayer()
+)
+
+func configPath() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "config.json")
+	}
+	return "config.json"
+}
+
+// persistLocked writes config.json. Caller must hold cfgMu.
+func persistLocked() {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return
+	}
+	p := configPath()
+	if err := os.WriteFile(p+".tmp", data, 0o644); err == nil {
+		os.Rename(p+".tmp", p)
+	}
+}
+
+func loadConfig() {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	data, err := os.ReadFile(configPath())
+	if err != nil {
+		cfg = Config{
+			WebInterfacePort: 8080,
+			VolumeLevel:      40,
+			CurrentSource:    0,
+			OutputDevice:     "auto",
+			Sources:          []Source{},
+		}
+		persistLocked()
+		log.Printf("created new config file: %s", configPath())
+		return
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		log.Printf("config parse error: %v", err)
+	}
+	if cfg.WebInterfacePort <= 0 {
+		cfg.WebInterfacePort = 8080
+	}
+	cfg.VolumeLevel = clampVol(cfg.VolumeLevel)
+	if cfg.OutputDevice == "" {
+		cfg.OutputDevice = "auto"
+	}
+	if cfg.Sources == nil {
+		cfg.Sources = []Source{}
+	}
+	if cfg.CurrentSource < 0 || cfg.CurrentSource >= len(cfg.Sources) {
+		cfg.CurrentSource = 0
+	}
+}
+
+func clampVol(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func writeJSON(w http.ResponseWriter, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(v)
+}
+
+func decodeBody(r *http.Request) map[string]interface{} {
+	var m map[string]interface{}
+	defer r.Body.Close()
+	json.NewDecoder(r.Body).Decode(&m)
+	if m == nil {
+		m = map[string]interface{}{}
+	}
+	return m
+}
+
+func respond(w http.ResponseWriter, errMsg string) {
+	resp := currentState()
+	if errMsg != "" {
+		resp["error"] = errMsg
+	}
+	writeJSON(w, resp)
+}
+
+func currentState() map[string]interface{} {
+	cfgMu.Lock()
+	c := cfg
+	cfgMu.Unlock()
+	devMu.Lock()
+	devs := append([]Device(nil), devCache...)
+	devMu.Unlock()
+	if devs == nil {
+		devs = []Device{}
+	}
+	selLocal := false
+	if c.CurrentSource >= 0 && c.CurrentSource < len(c.Sources) {
+		selLocal = isLocalPath(c.Sources[c.CurrentSource].Path)
+	}
+	st := player.Status(c.CurrentSource, selLocal)
+	return map[string]interface{}{
+		"config":  c,
+		"devices": devs,
+		"player":  st,
+	}
+}
+
+func startPlayback() error {
+	cfgMu.Lock()
+	idx := cfg.CurrentSource
+	vol := cfg.VolumeLevel
+	dev := cfg.OutputDevice
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		return fmt.Errorf("no source selected — add one first")
+	}
+	src := cfg.Sources[idx]
+	cfgMu.Unlock()
+	if dev == "" {
+		dev = "auto"
+	}
+	return player.Start(idx, src, dev, vol)
+}
+
+/* ---------------- HTTP handlers ---------------- */
+
+func hState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, currentState())
+}
+
+func hPlayer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	action, _ := b["action"].(string)
+	errMsg := ""
+
+	cfgMu.Lock()
+	idx := cfg.CurrentSource
+	selLocal := false
+	if idx >= 0 && idx < len(cfg.Sources) {
+		selLocal = isLocalPath(cfg.Sources[idx].Path)
+	}
+	cfgMu.Unlock()
+	st := player.Status(idx, selLocal)
+
+	switch action {
+	case "toggle":
+		if st.Active {
+			if st.Paused {
+				player.Resume()
+			} else {
+				player.Pause()
+			}
+		} else if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	case "play":
+		if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	case "pause":
+		player.Pause()
+	case "next":
+		if err := player.Step(1); err != nil {
+			errMsg = err.Error()
+		}
+	case "prev":
+		if err := player.Step(-1); err != nil {
+			errMsg = err.Error()
+		}
+	default:
+		errMsg = "unknown action"
+	}
+	respond(w, errMsg)
+}
+
+func hVolume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	f, _ := b["level"].(float64)
+	lv := clampVol(int(f))
+	cfgMu.Lock()
+	cfg.VolumeLevel = lv
+	persistLocked()
+	cfgMu.Unlock()
+	if player.IsActive() {
+		player.SetVolume(lv)
+	}
+	respond(w, "")
+}
+
+func hSelectSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		respond(w, "invalid source index")
+		return
+	}
+	cfg.CurrentSource = idx
+	persistLocked()
+	cfgMu.Unlock()
+
+	errMsg := ""
+	if player.IsActive() { // already playing → switch to the new source
+		if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	}
+	respond(w, errMsg)
+}
+
+func hSaveSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	name, _ := b["name"].(string)
+	path, _ := b["path"].(string)
+	path = strings.TrimSpace(path)
+	if path == "" {
+		respond(w, "link / path is required")
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = path
+	}
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx >= 0 && idx < len(cfg.Sources) {
+		cfg.Sources[idx] = Source{Name: name, Path: path}
+	} else {
+		cfg.Sources = append(cfg.Sources, Source{Name: name, Path: path})
+		if cfg.CurrentSource < 0 || cfg.CurrentSource >= len(cfg.Sources) {
+			cfg.CurrentSource = len(cfg.Sources) - 1
+		}
+	}
+	persistLocked()
+	cfgMu.Unlock()
+	respond(w, "")
+}
+
+func hDeleteSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		respond(w, "invalid source index")
+		return
+	}
+	cfg.Sources = append(cfg.Sources[:idx], cfg.Sources[idx+1:]...)
+	if cfg.CurrentSource >= len(cfg.Sources) {
+		cfg.CurrentSource = 0
+	} else if cfg.CurrentSource > idx {
+		cfg.CurrentSource--
+	}
+	persistLocked()
+	cfgMu.Unlock()
+
+	if player.IsActive() && player.CurrentIndex() == idx {
+		player.Stop()
+	}
+	respond(w, "")
+}
+
+func hSelectDevice(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	name, _ := b["name"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		respond(w, "device name is required")
+		return
+	}
+	cfgMu.Lock()
+	cfg.OutputDevice = name
+	persistLocked()
+	cfgMu.Unlock()
+
+	errMsg := ""
+	if player.IsActive() {
+		if err := player.SetDevice(name); err != nil {
+			errMsg = "could not switch output device: " + err.Error()
+		}
+	}
+	respond(w, errMsg)
+}
+
+func hPairBluetooth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	mac, _ := b["mac"].(string)
+	mac = strings.TrimSpace(mac)
+	if mac == "" {
+		respond(w, "mac address is required")
+		return
+	}
+	errMsg := ""
+	if err := pairBluetooth(mac); err != nil {
+		errMsg = err.Error()
+	}
+	rescanDevices()
+
+	macUs := strings.ReplaceAll(mac, ":", "_")
+	found := ""
+	devMu.Lock()
+	for _, d := range devCache {
+		if d.Type == "bluetooth" && d.Connected && strings.Contains(d.Name, macUs) {
+			found = d.Name
+			break
+		}
+	}
+	devMu.Unlock()
+
+	if found != "" {
+		cfgMu.Lock()
+		cfg.OutputDevice = found
+		persistLocked()
+		cfgMu.Unlock()
+		if player.IsActive() {
+			player.SetDevice(found)
+		}
+		errMsg = ""
+	} else if errMsg == "" {
+		errMsg = "device paired, but audio sink not detected yet — try Refresh devices"
+	}
+	respond(w, errMsg)
+}
+
+// hBluetoothScan discovers UNKNOWN nearby bluetooth devices.
+// Discovered devices are added to the output list (marked as not paired),
+// so the user can tap them and pair via the pairing dialog.
+func hBluetoothScan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	seconds := 10
+	if f, ok := b["seconds"].(float64); ok && f >= 3 && f <= 30 {
+		seconds = int(f)
+	}
+	errMsg := ""
+	if err := scanBluetooth(seconds); err != nil {
+		errMsg = err.Error()
+	}
+	rescanDevices()
+	respond(w, errMsg)
+}
+
+func hRefreshDevices(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	rescanDevices()
+
+	cfgMu.Lock()
+	cur := cfg.OutputDevice
+	cfgMu.Unlock()
+	if cur != "" && cur != "auto" {
+		devMu.Lock()
+		exists := false
+		for _, d := range devCache {
+			if d.Name == cur {
+				exists = true
+				break
+			}
+		}
+		devMu.Unlock()
+		if !exists {
+			cfgMu.Lock()
+			cfg.OutputDevice = "auto"
+			persistLocked()
+			cfgMu.Unlock()
+			if player.IsActive() {
+				player.SetDevice("auto")
+			}
+		}
+	}
+	respond(w, "")
+}
+
+func main() {
+	loadConfig()
+	rescanDevices() // detect audio outputs & bluetooth devices on start
+
+	mux := http.NewServeMux()
+	mux.Handle("/", http.FileServer(http.FS(webFS)))
+	mux.HandleFunc("/api/state", hState)
+	mux.HandleFunc("/api/player", hPlayer)
+	mux.HandleFunc("/api/volume", hVolume)
+	mux.HandleFunc("/api/select-source", hSelectSource)
+	mux.HandleFunc("/api/save-source", hSaveSource)
+	mux.HandleFunc("/api/delete-source", hDeleteSource)
+	mux.HandleFunc("/api/select-device", hSelectDevice)
+	mux.HandleFunc("/api/pair-bluetooth", hPairBluetooth)
+	mux.HandleFunc("/api/bluetooth/scan", hBluetoothScan)
+	mux.HandleFunc("/api/refresh-devices", hRefreshDevices)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sig
+		player.Stop()
+		os.Exit(0)
+	}()
+
+	cfgMu.Lock()
+	port := cfg.WebInterfacePort
+	cfgMu.Unlock()
+	addr := fmt.Sprintf(":%d", port)
+	log.Printf("QPlay web interface: http://0.0.0.0%s", addr)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+```html
+<!-- index.html (embedded into the Go binary via go:embed) -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"/>
+<meta name="theme-color" content="#0e1015"/>
+<title>QPlay — Audio Player</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/400.css"/>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/500.css"/>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/700.css"/>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+:root{
+  --bg:#0e1015;--panel:#171a23;--panel2:#1d212d;--border:#272c3a;
+  --text:#e9ebf3;--muted:#8a90a5;--accent:#7c6cf0;--accent-soft:rgba(124,108,240,.14);
+  --green:#3ddc84;--danger:#ff5d73;--radius:14px;
+}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;overflow:hidden}
+#app{height:100dvh;display:flex;flex-direction:column;gap:10px;
+  padding:calc(10px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));}
+
+/* ===== top player panel ===== */
+.player{background:linear-gradient(160deg,#1c2030,#151824);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;flex-shrink:0}
+.np{display:flex;align-items:center;gap:12px;margin-bottom:8px}
+.np-disc{width:44px;height:44px;border-radius:50%;background:radial-gradient(circle at center,#2a2f3f 0 20%,#10131b 21% 100%);border:2px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:17px;flex-shrink:0}
+.np-disc.spinning{animation:spin 5s linear infinite;border-color:var(--accent)}
+.np-info{min-width:0;flex:1}
+.np-title{font-weight:700;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.np-sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.controls{display:flex;align-items:center;justify-content:center;gap:18px;margin:8px 0 12px}
+.ctl{width:48px;height:48px;border-radius:50%;border:1px solid var(--border);background:var(--panel2);color:var(--text);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:transform .12s}
+.ctl:active{transform:scale(.92)}
+.ctl svg{width:22px;height:22px;fill:currentColor}
+.ctl.main{width:62px;height:62px;background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;box-shadow:0 6px 18px rgba(124,108,240,.35)}
+.ctl.main svg{width:28px;height:28px}
+.ctl.hidden{display:none}
+.vol{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.vol>svg{width:20px;height:20px;fill:var(--muted);flex-shrink:0}
+.vol input[type=range]{flex:1;-webkit-appearance:none;appearance:none;height:6px;border-radius:3px;background:linear-gradient(to right,var(--accent) var(--fill,40%),#2c3140 var(--fill,40%));outline:none}
+.vol input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#fff;border:3px solid var(--accent);cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+.vol input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#fff;border:3px solid var(--accent);cursor:pointer}
+.vol-val{font-size:12px;color:var(--muted);width:38px;text-align:right;flex-shrink:0}
+.meta{display:flex;gap:8px}
+.chip{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:7px 10px;display:flex;flex-direction:column;gap:2px}
+.chip-label{font-size:9.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+.chip-value{font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ===== middle panels ===== */
+.panels{flex:1;display:flex;gap:10px;min-height:0}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.panel.sources{flex:7 1 0}   /* 70% */
+.panel.devices{flex:3 1 0}   /* 30% */
+.panel-head{padding:10px 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border-bottom:1px solid var(--border);flex-shrink:0;display:flex;justify-content:space-between;align-items:center}
+.head-right{display:flex;align-items:center;gap:8px}
+.head-btn{width:26px;height:26px;border-radius:6px;border:1px solid var(--border);background:var(--panel2);color:var(--muted);display:flex;align-items:center;justify-content:center;cursor:pointer}
+.head-btn svg{width:14px;height:14px;fill:currentColor}
+.head-btn:active{color:var(--accent);border-color:var(--accent)}
+.head-btn:disabled{opacity:.5;pointer-events:none}
+.panel-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:8px}
+.empty{color:var(--muted);font-size:13px;text-align:center;padding:24px 10px;line-height:1.6}
+
+.src-item{display:flex;align-items:center;gap:8px;padding:10px;border-radius:10px;cursor:pointer;border:1px solid transparent;margin-bottom:6px;background:var(--panel2);transition:border-color .15s}
+.src-item:active{transform:scale(.99)}
+.src-item.active{border-color:var(--accent);background:var(--accent-soft)}
+.src-info{flex:1;min-width:0}
+.src-name{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
+.src-path{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
+.src-actions{display:flex;gap:6px;flex-shrink:0}
+.icon-btn{width:34px;height:34px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--muted);display:flex;align-items:center;justify-content:center;cursor:pointer}
+.icon-btn svg{width:15px;height:15px;fill:currentColor}
+.icon-btn.edit:active{color:var(--accent);border-color:var(--accent)}
+.icon-btn.del:active{color:var(--danger);border-color:var(--danger)}
+
+.badge{font-size:8.5px;padding:2px 6px;border-radius:6px;background:#2a2f3f;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.04em;flex-shrink:0}
+.badge.bt{background:rgba(61,156,255,.15);color:#5db2ff}
+.badge.live{background:rgba(61,220,132,.15);color:var(--green)}
+.badge.off{background:rgba(255,93,115,.12);color:var(--danger)}
+.badge.new{background:rgba(255,196,61,.14);color:#ffc43d}
+
+.dev-item{padding:10px;border-radius:10px;cursor:pointer;border:1px solid transparent;background:var(--panel2);margin-bottom:6px}
+.dev-item:active{transform:scale(.99)}
+.dev-item.active{border-color:var(--accent);background:var(--accent-soft)}
+.dev-name{font-size:12.5px;font-weight:600;line-height:1.35;word-break:break-word}
+.dev-type{display:flex;gap:5px;margin-top:6px;align-items:center;flex-wrap:wrap}
+
+/* ===== bottom bar ===== */
+.bottom{display:flex;gap:10px;flex-shrink:0}
+.bottom-btn{flex:1;height:50px;border-radius:12px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;transition:transform .12s}
+.bottom-btn:active{transform:scale(.97)}
+.bottom-btn.primary{background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;box-shadow:0 4px 14px rgba(124,108,240,.3)}
+.spin{animation:spin 1s linear infinite;display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* ===== modals ===== */
+.overlay{position:fixed;inset:0;background:rgba(5,7,12,.65);backdrop-filter:blur(4px);display:flex;align-items:flex-end;justify-content:center;z-index:50;opacity:0;pointer-events:none;transition:opacity .2s}
+.overlay.open{opacity:1;pointer-events:auto}
+.modal{width:100%;max-width:480px;background:var(--panel);border:1px solid var(--border);border-radius:18px 18px 0 0;padding:20px 18px calc(20px + env(safe-area-inset-bottom));transform:translateY(30px);transition:transform .25s}
+.overlay.open .modal{transform:translateY(0)}
+@media(min-width:600px){.overlay{align-items:center}.modal{border-radius:18px}}
+.modal h3{font-size:17px;margin-bottom:6px}
+.modal label{display:block;font-size:12px;color:var(--muted);margin:12px 0 6px;font-weight:500}
+.modal input{width:100%;background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:12px;color:var(--text);font-size:15px;font-family:inherit;outline:none}
+.modal input:focus{border-color:var(--accent)}
+.modal-actions{display:flex;gap:10px;margin-top:20px}
+.btn{flex:1;height:46px;border-radius:10px;font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;border:1px solid var(--border)}
+.btn.ghost{background:transparent;color:var(--muted)}
+.btn.solid{background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;color:#fff}
+.btn.danger{background:var(--danger);border:none;color:#fff}
+.btn:disabled{opacity:.5}
+.modal p{font-size:14px;color:var(--muted);line-height:1.55;margin-top:6px}
+.modal p b{color:var(--text)}
+
+/* ===== toast ===== */
+#toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:#232838;border:1px solid var(--border);color:var(--text);padding:10px 18px;border-radius:12px;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:100;max-width:90vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+#toast.err{border-color:var(--danger);color:#ffb3bd}
+
+@media(max-width:420px){
+  .ctl{width:42px;height:42px}.ctl.main{width:54px;height:54px}
+  .src-name{font-size:13px}.src-path{font-size:10.5px}
+  .bottom-btn{font-size:13px;height:46px}
+  .chip-value{font-size:11.5px}
+  .icon-btn{width:30px;height:30px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <!-- TOP: player panel -->
+  <header class="player">
+    <div class="np">
+      <div class="np-disc" id="npDisc">🎵</div>
+      <div class="np-info">
+        <div class="np-title" id="npTitle">Not playing</div>
+        <div class="np-sub" id="npSub">Select a source below</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button class="ctl" id="btnPrev" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2.2v12H6zm4 6 8.5 6V6z"/></svg></button>
+      <button class="ctl main" id="btnPlay" aria-label="Play/Pause"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg></button>
+      <button class="ctl" id="btnNext" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M15.8 6H18v12h-2.2zM5.5 18 14 12 5.5 6z"/></svg></button>
+    </div>
+    <div class="vol">
+      <svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 4.5v-15L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1c3.4.8 6 3.9 6 7.7s-2.6 6.9-6 7.7v2.1c4.6-.8 8-4.8 8-9.8s-3.4-9-8-9.8z"/></svg>
+      <input type="range" id="volSlider" min="0" max="100" value="40"/>
+      <span class="vol-val" id="volVal">40%</span>
+    </div>
+    <div class="meta">
+      <div class="chip"><span class="chip-label">Source</span><span class="chip-value" id="chipSource">—</span></div>
+      <div class="chip"><span class="chip-label">Output device</span><span class="chip-value" id="chipDevice">—</span></div>
+    </div>
+  </header>
+
+  <!-- MIDDLE: sources (70%) + output devices (30%) -->
+  <main class="panels">
+    <section class="panel sources">
+      <div class="panel-head"><span>Sources</span><span id="srcCount">0</span></div>
+      <div class="panel-body" id="srcList"></div>
+    </section>
+    <section class="panel devices">
+      <div class="panel-head">
+        <span>Outputs</span>
+        <span class="head-right">
+          <span id="devCount">0</span>
+          <button class="head-btn" id="btnScan" aria-label="Scan for nearby Bluetooth devices" title="Scan for nearby Bluetooth devices">
+            <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+          </button>
+        </span>
+      </div>
+      <div class="panel-body" id="devList"></div>
+    </section>
+  </main>
+
+  <!-- BOTTOM: actions -->
+  <footer class="bottom">
+    <button class="bottom-btn primary" id="btnAddSource">＋ Add source</button>
+    <button class="bottom-btn" id="btnRefresh">⟳ Refresh devices</button>
+  </footer>
+</div>
+
+<!-- add/edit source modal -->
+<div class="overlay" id="srcModal">
+  <div class="modal">
+    <h3 id="srcModalTitle">Add source</h3>
+    <label for="srcName">Name</label>
+    <input id="srcName" type="text" placeholder="e.g. Lounge FM" autocomplete="off"/>
+    <label for="srcPath">Link or local path (stream URL, folder, .m3u file)</label>
+    <input id="srcPath" type="text" placeholder="https://stream.example.com/radio  •  /home/user/Music  •  /music/list.m3u" autocomplete="off"/>
+    <div class="modal-actions">
+      <button class="btn ghost" id="srcCancel">Cancel</button>
+      <button class="btn solid" id="srcSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- bluetooth pairing modal -->
+<div class="overlay" id="pairModal">
+  <div class="modal">
+    <h3>Bluetooth device</h3>
+    <p id="pairText"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="pairCancel">Cancel</button>
+      <button class="btn solid" id="pairBtn">Pair &amp; connect</button>
+    </div>
+  </div>
+</div>
+
+<!-- delete confirm modal -->
+<div class="overlay" id="confirmModal">
+  <div class="modal">
+    <h3>Delete source</h3>
+    <p id="confirmText"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="confirmNo">Cancel</button>
+      <button class="btn danger" id="confirmYes">Delete</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = null, volLock = false, editIndex = -1, pairDev = null, delIndex = -1;
+
+const ICON = {
+  play : '<svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><path d="M6.5 5h3.5v14H6.5zM14 5h3.5v14H14z"/></svg>',
+  edit : '<svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>',
+  del  : '<svg viewBox="0 0 24 24"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>'
+};
+const SCAN_ICON = '<svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>';
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function isLocal(p){return !/^(https?|rtsp|rtmp|mms|srt|udp|rtp):\/\//i.test(String(p||'').trim());}
+function currentSource(){const c=state.config;return (c.sources||[])[c.current_source]||null;}
+function deviceLabel(name){const d=(state.devices||[]).find(x=>x.name===name);return d?d.label:(!name||name==='auto'?'System default':name);}
+
+let toastT;
+function toast(msg,isErr){const t=$('toast');t.textContent=msg;t.className=isErr?'show err':'show';clearTimeout(toastT);toastT=setTimeout(()=>{t.className='';},2800);}
+
+async function post(url,body){
+  try{
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+    const j=await r.json();
+    if(j&&j.config){state=j;render();}
+    if(j&&j.error)toast(j.error,true);
+    return j||{};
+  }catch(e){toast('Server connection error',true);return{};}
+}
+async function refresh(){
+  try{const r=await fetch('/api/state');state=await r.json();render();}catch(e){}
+}
+
+/* ---------- rendering ---------- */
+function render(){
+  if(!state||!state.config)return;
+  const p=state.player||{},c=state.config,src=currentSource();
+
+  $('npTitle').textContent = p.title || (src?src.name:'Nothing selected');
+  let sub='Not playing';
+  if(p.active){
+    sub = p.paused?'Paused':'Playing';
+    if(p.local&&p.count>1) sub += ' · track '+(p.pos+1)+'/'+p.count;
+    if(src) sub += ' · '+src.name;
+  }else if(src){
+    sub = isLocal(src.path)?'Local source · press play':'Stream · press play';
+  }
+  $('npSub').textContent = sub;
+
+  $('btnPlay').innerHTML = (p.active&&!p.paused)?ICON.pause:ICON.play;
+  $('npDisc').classList.toggle('spinning',!!(p.active&&!p.paused));
+  $('btnPrev').classList.toggle('hidden',!p.local);
+  $('btnNext').classList.toggle('hidden',!p.local);
+
+  if(!volLock){
+    $('volSlider').value=c.volume_level;
+    $('volSlider').style.setProperty('--fill',c.volume_level+'%');
+  }
+  $('volVal').textContent=c.volume_level+'%';
+
+  $('chipSource').textContent = src?src.name:'—';
+  $('chipDevice').textContent = deviceLabel(c.output_device||'auto');
+
+  renderSources();
+  renderDevices();
+}
+
+function renderSources(){
+  const el=$('srcList'),c=state.config,list=c.sources||[];
+  $('srcCount').textContent=list.length;
+  if(!list.length){el.innerHTML='<div class="empty">No sources yet.<br/>Tap “＋ Add source” below.</div>';return;}
+  el.innerHTML=list.map((s,i)=>{
+    const active=i===c.current_source;
+    const onAir=active&&state.player&&state.player.active;
+    let badge='<span class="badge">'+(isLocal(s.path)?'local':'stream')+'</span>';
+    if(onAir)badge='<span class="badge live">● on air</span>';
+    return '<div class="src-item'+(active?' active':'')+'" data-i="'+i+'">'+
+      '<div class="src-info">'+
+        '<div class="src-name">'+esc(s.name||'(unnamed)')+' '+badge+'</div>'+
+        '<div class="src-path" title="'+esc(s.path)+'">'+esc(s.path)+'</div>'+
+      '</div>'+
+      '<div class="src-actions">'+
+        '<button class="icon-btn edit" data-act="edit" aria-label="Edit">'+ICON.edit+'</button>'+
+        '<button class="icon-btn del" data-act="del" aria-label="Delete">'+ICON.del+'</button>'+
+      '</div></div>';
+  }).join('');
+}
+
+function renderDevices(){
+  const el=$('devList'),devs=state.devices||[];
+  $('devCount').textContent=devs.length;
+  if(!devs.length){el.innerHTML='<div class="empty">No output devices detected.</div>';return;}
+  const cur=state.config.output_device||'auto';
+  el.innerHTML=devs.map((d,i)=>{
+    let badges='<span class="badge'+(d.type==='bluetooth'?' bt':'')+'">'+(d.type==='bluetooth'?'Bluetooth':'System')+'</span>';
+    if(d.type==='bluetooth'){
+      if(d.connected)      badges+='<span class="badge live">connected</span>';
+      else if(d.paired)    badges+='<span class="badge off">not connected</span>';
+      else                 badges+='<span class="badge new">new · not paired</span>';
+    }
+    return '<div class="dev-item'+(d.name===cur?' active':'')+'" data-i="'+i+'">'+
+      '<div class="dev-name">'+esc(d.label)+'</div>'+
+      '<div class="dev-type">'+badges+'</div></div>';
+  }).join('');
+}
+
+/* ---------- interactions ---------- */
+$('srcList').addEventListener('click',e=>{
+  const btn=e.target.closest('[data-act]');
+  const item=e.target.closest('.src-item');
+  if(!item)return;
+  const i=+item.dataset.i;
+  if(btn&&btn.dataset.act==='edit'){openSourceModal(i);return;}
+  if(btn&&btn.dataset.act==='del'){confirmDelete(i);return;}
+  post('/api/select-source',{index:i});
+});
+
+$('devList').addEventListener('click',e=>{
+  const item=e.target.closest('.dev-item');
+  if(!item)return;
+  const d=(state.devices||[])[+item.dataset.i];
+  if(!d)return;
+  if(d.type==='bluetooth'&&!d.connected){openPairModal(d);return;}
+  post('/api/select-device',{name:d.name});
+});
+
+$('btnPlay').onclick =()=>post('/api/player',{action:'toggle'});
+$('btnPrev').onclick =()=>post('/api/player',{action:'prev'});
+$('btnNext').onclick =()=>post('/api/player',{action:'next'});
+
+const vol=$('volSlider');
+vol.addEventListener('input',()=>{
+  volLock=true;
+  vol.style.setProperty('--fill',vol.value+'%');
+  $('volVal').textContent=vol.value+'%';
+});
+vol.addEventListener('change',async()=>{
+  await post('/api/volume',{level:+vol.value});
+  volLock=false;
+});
+
+$('btnRefresh').onclick=async()=>{
+  const b=$('btnRefresh');
+  b.innerHTML='<span class="spin">⟳</span> Scanning…';
+  b.disabled=true;
+  await post('/api/refresh-devices',{});
+  b.disabled=false;
+  b.innerHTML='⟳ Refresh devices';
+  toast('Audio devices updated');
+};
+
+/* bluetooth discovery scan (finds UNKNOWN nearby devices) */
+$('btnScan').onclick=async()=>{
+  const b=$('btnScan');
+  if(b.disabled)return;
+  b.disabled=true;
+  b.innerHTML='<span class="spin">'+SCAN_ICON+'</span>';
+  toast('Scanning for nearby Bluetooth devices… (≈10s)');
+  const before=new Set((state.devices||[]).filter(d=>d.type==='bluetooth').map(d=>d.mac));
+  const r=await post('/api/bluetooth/scan',{seconds:10});
+  b.disabled=false;
+  b.innerHTML=SCAN_ICON;
+  if(!r.error){
+    const found=(r.devices||[]).filter(d=>d.type==='bluetooth'&&!before.has(d.mac));
+    toast(found.length?('Scan complete — '+found.length+' new device'+(found.length>1?'s':'')+' found'):'Scan complete — no new devices found');
+  }
+  refresh();
+};
+
+/* add / edit source modal */
+function openSourceModal(i){
+  editIndex=(i==null?-1:i);
+  $('srcModalTitle').textContent=editIndex>=0?'Edit source':'Add source';
+  if(editIndex>=0){
+    const s=state.config.sources[editIndex];
+    $('srcName').value=s.name||'';
+    $('srcPath').value=s.path||'';
+  }else{
+    $('srcName').value='';$('srcPath').value='';
+  }
+  $('srcModal').classList.add('open');
+  setTimeout(()=>$('srcName').focus(),250);
+}
+$('btnAddSource').onclick=()=>openSourceModal(null);
+$('srcCancel').onclick=()=>$('srcModal').classList.remove('open');
+$('srcSave').onclick=async()=>{
+  const name=$('srcName').value.trim(),path=$('srcPath').value.trim();
+  if(!path){toast('Enter a link or local path',true);return;}
+  const r=await post('/api/save-source',{index:editIndex,name:name||path,path:path});
+  if(!r.error)$('srcModal').classList.remove('open');
+};
+
+/* bluetooth pair modal */
+function openPairModal(d){
+  pairDev=d;
+  $('pairText').innerHTML = d.paired
+    ? 'Device <b>'+esc(d.label)+' ('+esc(d.mac)+')</b> is paired but not connected. Connect it now?'
+    : 'Device <b>'+esc(d.label)+' ('+esc(d.mac)+')</b> was found by scan and is not paired yet. Pair and connect it now?';
+  $('pairBtn').textContent = d.paired ? 'Connect' : 'Pair & connect';
+  const b=$('pairBtn');
+  b.disabled=false;
+  $('pairModal').classList.add('open');
+}
+$('pairCancel').onclick=()=>$('pairModal').classList.remove('open');
+$('pairBtn').onclick=async()=>{
+  const b=$('pairBtn');
+  b.disabled=true;b.innerHTML='<span class="spin">⟳</span> Working…';
+  const r=await post('/api/pair-bluetooth',{mac:pairDev.mac});
+  $('pairModal').classList.remove('open');
+  if(!r.error)toast('Bluetooth device connected');
+};
+
+/* delete confirm modal */
+function confirmDelete(i){
+  delIndex=i;
+  const s=state.config.sources[i];
+  $('confirmText').innerHTML='Delete source <b>'+esc(s.name||s.path)+'</b>?';
+  $('confirmModal').classList.add('open');
+}
+$('confirmNo').onclick=()=>$('confirmModal').classList.remove('open');
+$('confirmYes').onclick=()=>{
+  $('confirmModal').classList.remove('open');
+  post('/api/delete-source',{index:delIndex});
+};
+
+/* close modals on overlay click / ESC */
+document.querySelectorAll('.overlay').forEach(o=>o.addEventListener('click',e=>{if(e.target===o)o.classList.remove('open');}));
+document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.overlay.open').forEach(o=>o.classList.remove('open'));});
+
+refresh();
+setInterval(refresh,1500);
+</script>
+</body>
+</html>
+```
+
+### USER
+Functions pairBluetooth and scanBluetooth is not call inside detectDevices, and unknown devices are not detected. Fix this pls
+
+### ASSISTANT
+```go
+// devices.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Device struct {
+	Name      string `json:"name"`      // mpv/pulseaudio sink name (or synthesized for unconnected BT)
+	Label     string `json:"label"`     // human readable name
+	Type      string `json:"type"`      // "system" | "bluetooth"
+	MAC       string `json:"mac"`       // bluetooth MAC when known
+	Connected bool   `json:"connected"` // bluetooth: audio sink currently exists
+	Paired    bool   `json:"paired"`    // bluetooth: already paired (false = discovered by scan, needs pairing)
+}
+
+var (
+	scanMu sync.Mutex // only one bluetooth discovery at a time
+
+	// cache of devices discovered by the latest bluetooth scan.
+	// Needed because some bluez versions do not immediately list
+	// freshly discovered (unknown) devices in `bluetoothctl devices`.
+	lastScanMu   sync.Mutex
+	lastScan     map[string]string // mac -> name
+	lastScanTime time.Time
+)
+
+const lastScanTTL = 10 * time.Minute
+
+func runCmd(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// parseBTDeviceLines parses bluetoothctl output lines like:
+//
+//	Device AA:BB:CC:DD:EE:FF Some Name          (from `bluetoothctl devices`)
+//	[NEW] Device AA:BB:CC:DD:EE:FF Some Name    (from live discovery output)
+//
+// and returns mac -> name. Lines like "[CHG] Device ... RSSI: -60" are ignored.
+func parseBTDeviceLines(out string) map[string]string {
+	res := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[NEW] Device ") {
+			line = strings.TrimPrefix(line, "[NEW] ")
+		}
+		if !strings.HasPrefix(line, "Device ") {
+			continue
+		}
+		rest := strings.TrimPrefix(line, "Device ")
+		sp := strings.SplitN(rest, " ", 2)
+		if len(sp) < 2 {
+			continue
+		}
+		mac := sp[0]
+		if len(mac) != 17 || strings.Count(mac, ":") != 5 {
+			continue
+		}
+		name := strings.TrimSpace(sp[1])
+		if name == "" {
+			continue
+		}
+		res[mac] = name
+	}
+	return res
+}
+
+// storeScanResults remembers devices discovered during a scan.
+func storeScanResults(found map[string]string) {
+	if len(found) == 0 {
+		return
+	}
+	lastScanMu.Lock()
+	defer lastScanMu.Unlock()
+	if lastScan == nil {
+		lastScan = map[string]string{}
+	}
+	for mac, name := range found {
+		lastScan[mac] = name
+	}
+	lastScanTime = time.Now()
+}
+
+// recentScanResults returns the cached discovery results (if not older than TTL).
+func recentScanResults() map[string]string {
+	lastScanMu.Lock()
+	defer lastScanMu.Unlock()
+	out := map[string]string{}
+	if lastScanTime.IsZero() || time.Since(lastScanTime) > lastScanTTL {
+		return out
+	}
+	for k, v := range lastScan {
+		out[k] = v
+	}
+	return out
+}
+
+// pairedBluetoothMacs returns the set of currently paired MAC addresses.
+func pairedBluetoothMacs() map[string]bool {
+	paired := map[string]bool{}
+	if out, err := runCmd(5*time.Second, "bluetoothctl", "devices", "Paired"); err == nil {
+		for mac := range parseBTDeviceLines(out) {
+			paired[mac] = true
+		}
+	}
+	if len(paired) == 0 {
+		// older bluez versions use "paired-devices"
+		if out, err := runCmd(5*time.Second, "bluetoothctl", "paired-devices"); err == nil {
+			for mac := range parseBTDeviceLines(out) {
+				paired[mac] = true
+			}
+		}
+	}
+	return paired
+}
+
+type pactlSink struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// detectDevices scans audio outputs (pactl sinks) and bluetooth audio devices:
+// paired/known ones AND unknown ones discovered by the latest scan
+// (scanBluetooth fills the lastScan cache; rescanDevices(scanSeconds>0)
+// runs discovery automatically before detection).
+func detectDevices() []Device {
+	devs := []Device{{Name: "auto", Label: "System default", Type: "system", Connected: true, Paired: true}}
+	btSinks := map[string]bool{} // MAC_with_underscores -> sink exists
+
+	// 1) PulseAudio / PipeWire sinks (system + currently connected bluetooth)
+	if out, err := runCmd(5*time.Second, "pactl", "-f", "json", "list", "sinks"); err == nil && out != "" {
+		var sinks []pactlSink
+		if json.Unmarshal([]byte(out), &sinks) == nil {
+			for _, s := range sinks {
+				if s.Name == "" {
+					continue
+				}
+				isBT := strings.Contains(s.Name, "bluez")
+				label := s.Description
+				if label == "" {
+					label = s.Name
+				}
+				typ := "system"
+				mac := ""
+				if isBT {
+					typ = "bluetooth"
+					// sink names look like: bluez_sink.XX_XX_XX_XX_XX_XX.a2dp_sink
+					parts := strings.Split(s.Name, ".")
+					if len(parts) >= 2 {
+						btSinks[parts[1]] = true
+						mac = strings.ReplaceAll(parts[1], "_", ":")
+					}
+				}
+				devs = append(devs, Device{Name: s.Name, Label: label, Type: typ, MAC: mac, Connected: true, Paired: true})
+			}
+		}
+	}
+
+	paired := pairedBluetoothMacs()
+
+	// 2) All known bluetooth devices (paired + cached by bluez)
+	known := map[string]bool{}
+	if out, err := runCmd(5*time.Second, "bluetoothctl", "devices"); err == nil {
+		for mac, name := range parseBTDeviceLines(out) {
+			known[mac] = true
+			macUs := strings.ReplaceAll(mac, ":", "_")
+			if btSinks[macUs] {
+				// sink already listed — enrich it with MAC / paired flag
+				for i := range devs {
+					if devs[i].Type == "bluetooth" && strings.Contains(devs[i].Name, macUs) {
+						if devs[i].MAC == "" {
+							devs[i].MAC = mac
+						}
+						devs[i].Paired = true
+					}
+				}
+				continue
+			}
+			devs = append(devs, Device{
+				Name:      "bluez_sink." + macUs + ".a2dp_sink",
+				Label:     name,
+				Type:      "bluetooth",
+				MAC:       mac,
+				Connected: false,
+				Paired:    paired[mac],
+			})
+		}
+	}
+
+	// 3) UNKNOWN devices discovered by the latest scan that bluez
+	//    does not (yet) report in `bluetoothctl devices`
+	for mac, name := range recentScanResults() {
+		if known[mac] {
+			continue // already listed above with authoritative data
+		}
+		macUs := strings.ReplaceAll(mac, ":", "_")
+		if btSinks[macUs] {
+			continue // already connected as an audio sink
+		}
+		known[mac] = true
+		devs = append(devs, Device{
+			Name:      "bluez_sink." + macUs + ".a2dp_sink",
+			Label:     name,
+			Type:      "bluetooth",
+			MAC:       mac,
+			Connected: false,
+			Paired:    paired[mac],
+		})
+	}
+
+	// stable, readable order: system sinks first, then bluetooth, alphabetical
+	tail := devs[1:]
+	sort.SliceStable(tail, func(i, j int) bool {
+		if tail[i].Type != tail[j].Type {
+			return tail[i].Type == "system"
+		}
+		return tail[i].Label < tail[j].Label
+	})
+	return devs
+}
+
+// rescanDevices re-detects all audio outputs and bluetooth devices.
+// If scanSeconds > 0 it FIRST runs a bluetooth discovery scan, so that
+// unknown nearby devices are found and added to the list as well.
+func rescanDevices(scanSeconds int) []Device {
+	if scanSeconds > 0 {
+		if err := scanBluetooth(scanSeconds); err != nil {
+			log.Printf("bluetooth scan: %v", err)
+		}
+	}
+	devs := detectDevices()
+	devMu.Lock()
+	devCache = devs
+	devMu.Unlock()
+	return devs
+}
+
+// scanBluetooth runs discovery so that UNKNOWN nearby bluetooth devices
+// become visible. Discovered devices are parsed from the scan output and
+// cached (lastScan), so detectDevices() lists them even before bluez adds
+// them to its own device cache. They can then be paired via pairBluetooth().
+func scanBluetooth(seconds int) error {
+	if !scanMu.TryLock() {
+		return fmt.Errorf("bluetooth scan is already in progress")
+	}
+	defer scanMu.Unlock()
+
+	if _, err := exec.LookPath("bluetoothctl"); err != nil {
+		return fmt.Errorf("bluetoothctl not found — install bluez")
+	}
+	if seconds < 3 {
+		seconds = 3
+	}
+	if seconds > 30 {
+		seconds = 30
+	}
+
+	runCmd(5*time.Second, "bluetoothctl", "power", "on")
+
+	// Preferred: one-shot timed scan (bluez >= 5.55):
+	//   bluetoothctl --timeout N scan on
+	// Its stdout contains "[NEW] Device <mac> <name>" lines for every
+	// discovered (including unknown/unpaired) device.
+	start := time.Now()
+	out, err := runCmd(time.Duration(seconds+8)*time.Second, "bluetoothctl", "--timeout", strconv.Itoa(seconds), "scan", "on")
+	if err == nil || time.Since(start) >= time.Duration(seconds)*time.Second/2 {
+		// scan actually ran for (at least) the discovery window — success
+		storeScanResults(parseBTDeviceLines(out))
+		return nil
+	}
+
+	// Fallback for older bluez: start discovery, wait, stop it.
+	// Discovered devices get cached by bluez and show up in `bluetoothctl devices`.
+	if _, err := runCmd(5*time.Second, "bluetoothctl", "scan", "on"); err != nil {
+		return fmt.Errorf("bluetooth scan failed: %v", err)
+	}
+	time.Sleep(time.Duration(seconds) * time.Second)
+	runCmd(5*time.Second, "bluetoothctl", "scan", "off")
+	return nil
+}
+
+// pairBluetooth pairs, trusts and connects a bluetooth audio device
+// (works for both already-paired and freshly discovered unknown devices),
+// then waits for its audio sink to appear.
+func pairBluetooth(mac string) error {
+	if _, err := exec.LookPath("bluetoothctl"); err != nil {
+		return fmt.Errorf("bluetoothctl not found — install bluez")
+	}
+	runCmd(5*time.Second, "bluetoothctl", "power", "on")
+	runCmd(25*time.Second, "bluetoothctl", "pair", mac) // may already be paired — best effort
+	runCmd(5*time.Second, "bluetoothctl", "trust", mac)
+	if out, err := runCmd(20*time.Second, "bluetoothctl", "connect", mac); err != nil {
+		return fmt.Errorf("bluetooth connect failed: %v (%s)", err, out)
+	}
+	macUs := strings.ReplaceAll(mac, ":", "_")
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if out, err := runCmd(3*time.Second, "pactl", "-f", "json", "list", "sinks"); err == nil && strings.Contains(out, macUs) {
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return fmt.Errorf("device connected, but audio sink did not appear yet")
+}
+```
+
+```go
+// main.go
+// QPlay — lightweight audio player service with mobile-friendly web interface.
+//
+// Build:   go build -o qplay .
+// Run:     ./qplay
+// Open:    http://<host>:8080
+//
+// Requires: mpv (playback engine, must be in PATH).
+// Linux:    pactl (pipewire-pulse or pulseaudio-utils) for audio outputs,
+//           bluez (bluetoothctl) for bluetooth detection, scanning & pairing.
+// Settings are stored in config.json next to the binary. No database is used.
+package main
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+//go:embed index.html
+var webFS embed.FS
+
+type Source struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type Config struct {
+	WebInterfacePort int      `json:"web_interface_port"`
+	VolumeLevel      int      `json:"volume_level"`
+	CurrentSource    int      `json:"current_source"`
+	OutputDevice     string   `json:"output_device"`
+	Sources          []Source `json:"sources"`
+}
+
+var (
+	cfgMu sync.Mutex
+	cfg   Config
+
+	devMu    sync.Mutex
+	devCache []Device
+
+	player = NewPlayer()
+)
+
+func configPath() string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "config.json")
+	}
+	return "config.json"
+}
+
+// persistLocked writes config.json. Caller must hold cfgMu.
+func persistLocked() {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return
+	}
+	p := configPath()
+	if err := os.WriteFile(p+".tmp", data, 0o644); err == nil {
+		os.Rename(p+".tmp", p)
+	}
+}
+
+func loadConfig() {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	data, err := os.ReadFile(configPath())
+	if err != nil {
+		cfg = Config{
+			WebInterfacePort: 8080,
+			VolumeLevel:      40,
+			CurrentSource:    0,
+			OutputDevice:     "auto",
+			Sources:          []Source{},
+		}
+		persistLocked()
+		log.Printf("created new config file: %s", configPath())
+		return
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		log.Printf("config parse error: %v", err)
+	}
+	if cfg.WebInterfacePort <= 0 {
+		cfg.WebInterfacePort = 8080
+	}
+	cfg.VolumeLevel = clampVol(cfg.VolumeLevel)
+	if cfg.OutputDevice == "" {
+		cfg.OutputDevice = "auto"
+	}
+	if cfg.Sources == nil {
+		cfg.Sources = []Source{}
+	}
+	if cfg.CurrentSource < 0 || cfg.CurrentSource >= len(cfg.Sources) {
+		cfg.CurrentSource = 0
+	}
+}
+
+func clampVol(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func writeJSON(w http.ResponseWriter, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(v)
+}
+
+func decodeBody(r *http.Request) map[string]interface{} {
+	var m map[string]interface{}
+	defer r.Body.Close()
+	json.NewDecoder(r.Body).Decode(&m)
+	if m == nil {
+		m = map[string]interface{}{}
+	}
+	return m
+}
+
+func respond(w http.ResponseWriter, errMsg string) {
+	resp := currentState()
+	if errMsg != "" {
+		resp["error"] = errMsg
+	}
+	writeJSON(w, resp)
+}
+
+func currentState() map[string]interface{} {
+	cfgMu.Lock()
+	c := cfg
+	cfgMu.Unlock()
+	devMu.Lock()
+	devs := append([]Device(nil), devCache...)
+	devMu.Unlock()
+	if devs == nil {
+		devs = []Device{}
+	}
+	selLocal := false
+	if c.CurrentSource >= 0 && c.CurrentSource < len(c.Sources) {
+		selLocal = isLocalPath(c.Sources[c.CurrentSource].Path)
+	}
+	st := player.Status(c.CurrentSource, selLocal)
+	return map[string]interface{}{
+		"config":  c,
+		"devices": devs,
+		"player":  st,
+	}
+}
+
+func startPlayback() error {
+	cfgMu.Lock()
+	idx := cfg.CurrentSource
+	vol := cfg.VolumeLevel
+	dev := cfg.OutputDevice
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		return fmt.Errorf("no source selected — add one first")
+	}
+	src := cfg.Sources[idx]
+	cfgMu.Unlock()
+	if dev == "" {
+		dev = "auto"
+	}
+	return player.Start(idx, src, dev, vol)
+}
+
+/* ---------------- HTTP handlers ---------------- */
+
+func hState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, currentState())
+}
+
+func hPlayer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	action, _ := b["action"].(string)
+	errMsg := ""
+
+	cfgMu.Lock()
+	idx := cfg.CurrentSource
+	selLocal := false
+	if idx >= 0 && idx < len(cfg.Sources) {
+		selLocal = isLocalPath(cfg.Sources[idx].Path)
+	}
+	cfgMu.Unlock()
+	st := player.Status(idx, selLocal)
+
+	switch action {
+	case "toggle":
+		if st.Active {
+			if st.Paused {
+				player.Resume()
+			} else {
+				player.Pause()
+			}
+		} else if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	case "play":
+		if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	case "pause":
+		player.Pause()
+	case "next":
+		if err := player.Step(1); err != nil {
+			errMsg = err.Error()
+		}
+	case "prev":
+		if err := player.Step(-1); err != nil {
+			errMsg = err.Error()
+		}
+	default:
+		errMsg = "unknown action"
+	}
+	respond(w, errMsg)
+}
+
+func hVolume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	f, _ := b["level"].(float64)
+	lv := clampVol(int(f))
+	cfgMu.Lock()
+	cfg.VolumeLevel = lv
+	persistLocked()
+	cfgMu.Unlock()
+	if player.IsActive() {
+		player.SetVolume(lv)
+	}
+	respond(w, "")
+}
+
+func hSelectSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		respond(w, "invalid source index")
+		return
+	}
+	cfg.CurrentSource = idx
+	persistLocked()
+	cfgMu.Unlock()
+
+	errMsg := ""
+	if player.IsActive() { // already playing → switch to the new source
+		if err := startPlayback(); err != nil {
+			errMsg = err.Error()
+		}
+	}
+	respond(w, errMsg)
+}
+
+func hSaveSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	name, _ := b["name"].(string)
+	path, _ := b["path"].(string)
+	path = strings.TrimSpace(path)
+	if path == "" {
+		respond(w, "link / path is required")
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = path
+	}
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx >= 0 && idx < len(cfg.Sources) {
+		cfg.Sources[idx] = Source{Name: name, Path: path}
+	} else {
+		cfg.Sources = append(cfg.Sources, Source{Name: name, Path: path})
+		if cfg.CurrentSource < 0 || cfg.CurrentSource >= len(cfg.Sources) {
+			cfg.CurrentSource = len(cfg.Sources) - 1
+		}
+	}
+	persistLocked()
+	cfgMu.Unlock()
+	respond(w, "")
+}
+
+func hDeleteSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	idx := -1
+	if f, ok := b["index"].(float64); ok {
+		idx = int(f)
+	}
+	cfgMu.Lock()
+	if idx < 0 || idx >= len(cfg.Sources) {
+		cfgMu.Unlock()
+		respond(w, "invalid source index")
+		return
+	}
+	cfg.Sources = append(cfg.Sources[:idx], cfg.Sources[idx+1:]...)
+	if cfg.CurrentSource >= len(cfg.Sources) {
+		cfg.CurrentSource = 0
+	} else if cfg.CurrentSource > idx {
+		cfg.CurrentSource--
+	}
+	persistLocked()
+	cfgMu.Unlock()
+
+	if player.IsActive() && player.CurrentIndex() == idx {
+		player.Stop()
+	}
+	respond(w, "")
+}
+
+func hSelectDevice(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	name, _ := b["name"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		respond(w, "device name is required")
+		return
+	}
+	cfgMu.Lock()
+	cfg.OutputDevice = name
+	persistLocked()
+	cfgMu.Unlock()
+
+	errMsg := ""
+	if player.IsActive() {
+		if err := player.SetDevice(name); err != nil {
+			errMsg = "could not switch output device: " + err.Error()
+		}
+	}
+	respond(w, errMsg)
+}
+
+func hPairBluetooth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	mac, _ := b["mac"].(string)
+	mac = strings.TrimSpace(mac)
+	if mac == "" {
+		respond(w, "mac address is required")
+		return
+	}
+	errMsg := ""
+	if err := pairBluetooth(mac); err != nil {
+		errMsg = err.Error()
+	}
+	rescanDevices(0) // fast re-detect, no discovery scan needed here
+
+	macUs := strings.ReplaceAll(mac, ":", "_")
+	found := ""
+	devMu.Lock()
+	for _, d := range devCache {
+		if d.Type == "bluetooth" && d.Connected && strings.Contains(d.Name, macUs) {
+			found = d.Name
+			break
+		}
+	}
+	devMu.Unlock()
+
+	if found != "" {
+		cfgMu.Lock()
+		cfg.OutputDevice = found
+		persistLocked()
+		cfgMu.Unlock()
+		if player.IsActive() {
+			player.SetDevice(found)
+		}
+		errMsg = ""
+	} else if errMsg == "" {
+		errMsg = "device paired, but audio sink not detected yet — try Refresh devices"
+	}
+	respond(w, errMsg)
+}
+
+// hBluetoothScan runs an explicit deep discovery of UNKNOWN nearby
+// bluetooth devices. Discovered devices are added to the output list
+// (marked "new · not paired") and can be paired with one tap.
+func hBluetoothScan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	b := decodeBody(r)
+	seconds := 12
+	if f, ok := b["seconds"].(float64); ok && f >= 3 && f <= 30 {
+		seconds = int(f)
+	}
+	errMsg := ""
+	if err := scanBluetooth(seconds); err != nil {
+		errMsg = err.Error()
+	}
+	rescanDevices(0) // rebuild device list including fresh scan results
+	respond(w, errMsg)
+}
+
+func hRefreshDevices(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	// full re-scan: audio outputs + bluetooth discovery (finds unknown devices)
+	rescanDevices(8)
+
+	cfgMu.Lock()
+	cur := cfg.OutputDevice
+	cfgMu.Unlock()
+	if cur != "" && cur != "auto" {
+		devMu.Lock()
+		exists := false
+		for _, d := range devCache {
+			if d.Name == cur {
+				exists = true
+				break
+			}
+		}
+		devMu.Unlock()
+		if !exists {
+			cfgMu.Lock()
+			cfg.OutputDevice = "auto"
+			persistLocked()
+			cfgMu.Unlock()
+			if player.IsActive() {
+				player.SetDevice("auto")
+			}
+		}
+	}
+	respond(w, "")
+}
+
+func main() {
+	loadConfig()
+
+	// Fast detection on start (audio sinks + already known bluetooth devices),
+	// then a background discovery scan so UNKNOWN nearby bluetooth devices
+	// are found too and appear in the web interface without blocking startup.
+	rescanDevices(0)
+	go func() {
+		rescanDevices(12)
+		log.Printf("startup bluetooth discovery scan finished: %d device(s) visible", len(devCache))
+	}()
+
+	mux := http.NewServeMux()
+	mux.Handle("/", http.FileServer(http.FS(webFS)))
+	mux.HandleFunc("/api/state", hState)
+	mux.HandleFunc("/api/player", hPlayer)
+	mux.HandleFunc("/api/volume", hVolume)
+	mux.HandleFunc("/api/select-source", hSelectSource)
+	mux.HandleFunc("/api/save-source", hSaveSource)
+	mux.HandleFunc("/api/delete-source", hDeleteSource)
+	mux.HandleFunc("/api/select-device", hSelectDevice)
+	mux.HandleFunc("/api/pair-bluetooth", hPairBluetooth)
+	mux.HandleFunc("/api/bluetooth/scan", hBluetoothScan)
+	mux.HandleFunc("/api/refresh-devices", hRefreshDevices)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sig
+		player.Stop()
+		os.Exit(0)
+	}()
+
+	cfgMu.Lock()
+	port := cfg.WebInterfacePort
+	cfgMu.Unlock()
+	addr := fmt.Sprintf(":%d", port)
+	log.Printf("QPlay web interface: http://0.0.0.0%s", addr)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+### USER
+ change web interface structure for mobile phones only pls - when phone is in portrait mode in the middle panels  must be positioned one above the other - panel containing source links must be at top(70% of free space) and device panel below it(30% of free space)
+
+### ASSISTANT
+```html
+<!-- index.html (embedded into the Go binary via go:embed) -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"/>
+<meta name="theme-color" content="#0e1015"/>
+<title>QPlay — Audio Player</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/400.css"/>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/500.css"/>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/700.css"/>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+:root{
+  --bg:#0e1015;--panel:#171a23;--panel2:#1d212d;--border:#272c3a;
+  --text:#e9ebf3;--muted:#8a90a5;--accent:#7c6cf0;--accent-soft:rgba(124,108,240,.14);
+  --green:#3ddc84;--danger:#ff5d73;--radius:14px;
+}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;overflow:hidden}
+#app{height:100dvh;display:flex;flex-direction:column;gap:10px;
+  padding:calc(10px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));}
+
+/* ===== top player panel ===== */
+.player{background:linear-gradient(160deg,#1c2030,#151824);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;flex-shrink:0}
+.np{display:flex;align-items:center;gap:12px;margin-bottom:8px}
+.np-disc{width:44px;height:44px;border-radius:50%;background:radial-gradient(circle at center,#2a2f3f 0 20%,#10131b 21% 100%);border:2px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:17px;flex-shrink:0}
+.np-disc.spinning{animation:spin 5s linear infinite;border-color:var(--accent)}
+.np-info{min-width:0;flex:1}
+.np-title{font-weight:700;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.np-sub{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.controls{display:flex;align-items:center;justify-content:center;gap:18px;margin:8px 0 12px}
+.ctl{width:48px;height:48px;border-radius:50%;border:1px solid var(--border);background:var(--panel2);color:var(--text);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:transform .12s}
+.ctl:active{transform:scale(.92)}
+.ctl svg{width:22px;height:22px;fill:currentColor}
+.ctl.main{width:62px;height:62px;background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;box-shadow:0 6px 18px rgba(124,108,240,.35)}
+.ctl.main svg{width:28px;height:28px}
+.ctl.hidden{display:none}
+.vol{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.vol>svg{width:20px;height:20px;fill:var(--muted);flex-shrink:0}
+.vol input[type=range]{flex:1;-webkit-appearance:none;appearance:none;height:6px;border-radius:3px;background:linear-gradient(to right,var(--accent) var(--fill,40%),#2c3140 var(--fill,40%));outline:none}
+.vol input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#fff;border:3px solid var(--accent);cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+.vol input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#fff;border:3px solid var(--accent);cursor:pointer}
+.vol-val{font-size:12px;color:var(--muted);width:38px;text-align:right;flex-shrink:0}
+.meta{display:flex;gap:8px}
+.chip{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:7px 10px;display:flex;flex-direction:column;gap:2px}
+.chip-label{font-size:9.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+.chip-value{font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ===== middle panels ===== */
+.panels{flex:1;display:flex;flex-direction:row;gap:10px;min-height:0}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);display:flex;flex-direction:column;min-width:0;overflow:hidden}
+.panel.sources{flex:7 1 0}   /* 70% */
+.panel.devices{flex:3 1 0}   /* 30% */
+
+/* phone in PORTRAIT mode: panels stacked vertically —
+   sources on top (70% of free height), devices below (30% of free height) */
+@media (max-width:820px) and (orientation:portrait){
+  .panels{flex-direction:column}
+  .panel.sources{flex:7 1 0;min-height:0;min-width:0}
+  .panel.devices{flex:3 1 0;min-height:0;min-width:0}
+}
+
+.panel-head{padding:10px 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);border-bottom:1px solid var(--border);flex-shrink:0;display:flex;justify-content:space-between;align-items:center}
+.head-right{display:flex;align-items:center;gap:8px}
+.head-btn{width:26px;height:26px;border-radius:6px;border:1px solid var(--border);background:var(--panel2);color:var(--muted);display:flex;align-items:center;justify-content:center;cursor:pointer}
+.head-btn svg{width:14px;height:14px;fill:currentColor}
+.head-btn:active{color:var(--accent);border-color:var(--accent)}
+.head-btn:disabled{opacity:.5;pointer-events:none}
+.panel-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:8px}
+.empty{color:var(--muted);font-size:13px;text-align:center;padding:24px 10px;line-height:1.6}
+
+.src-item{display:flex;align-items:center;gap:8px;padding:10px;border-radius:10px;cursor:pointer;border:1px solid transparent;margin-bottom:6px;background:var(--panel2);transition:border-color .15s}
+.src-item:active{transform:scale(.99)}
+.src-item.active{border-color:var(--accent);background:var(--accent-soft)}
+.src-info{flex:1;min-width:0}
+.src-name{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
+.src-path{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:3px}
+.src-actions{display:flex;gap:6px;flex-shrink:0}
+.icon-btn{width:34px;height:34px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--muted);display:flex;align-items:center;justify-content:center;cursor:pointer}
+.icon-btn svg{width:15px;height:15px;fill:currentColor}
+.icon-btn.edit:active{color:var(--accent);border-color:var(--accent)}
+.icon-btn.del:active{color:var(--danger);border-color:var(--danger)}
+
+.badge{font-size:8.5px;padding:2px 6px;border-radius:6px;background:#2a2f3f;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.04em;flex-shrink:0}
+.badge.bt{background:rgba(61,156,255,.15);color:#5db2ff}
+.badge.live{background:rgba(61,220,132,.15);color:var(--green)}
+.badge.off{background:rgba(255,93,115,.12);color:var(--danger)}
+.badge.new{background:rgba(255,196,61,.14);color:#ffc43d}
+
+.dev-item{padding:10px;border-radius:10px;cursor:pointer;border:1px solid transparent;background:var(--panel2);margin-bottom:6px}
+.dev-item:active{transform:scale(.99)}
+.dev-item.active{border-color:var(--accent);background:var(--accent-soft)}
+.dev-name{font-size:12.5px;font-weight:600;line-height:1.35;word-break:break-word}
+.dev-type{display:flex;gap:5px;margin-top:6px;align-items:center;flex-wrap:wrap}
+
+/* ===== bottom bar ===== */
+.bottom{display:flex;gap:10px;flex-shrink:0}
+.bottom-btn{flex:1;height:50px;border-radius:12px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;transition:transform .12s}
+.bottom-btn:active{transform:scale(.97)}
+.bottom-btn.primary{background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;box-shadow:0 4px 14px rgba(124,108,240,.3)}
+.spin{animation:spin 1s linear infinite;display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* ===== modals ===== */
+.overlay{position:fixed;inset:0;background:rgba(5,7,12,.65);backdrop-filter:blur(4px);display:flex;align-items:flex-end;justify-content:center;z-index:50;opacity:0;pointer-events:none;transition:opacity .2s}
+.overlay.open{opacity:1;pointer-events:auto}
+.modal{width:100%;max-width:480px;background:var(--panel);border:1px solid var(--border);border-radius:18px 18px 0 0;padding:20px 18px calc(20px + env(safe-area-inset-bottom));transform:translateY(30px);transition:transform .25s}
+.overlay.open .modal{transform:translateY(0)}
+@media(min-width:600px){.overlay{align-items:center}.modal{border-radius:18px}}
+.modal h3{font-size:17px;margin-bottom:6px}
+.modal label{display:block;font-size:12px;color:var(--muted);margin:12px 0 6px;font-weight:500}
+.modal input{width:100%;background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:12px;color:var(--text);font-size:15px;font-family:inherit;outline:none}
+.modal input:focus{border-color:var(--accent)}
+.modal-actions{display:flex;gap:10px;margin-top:20px}
+.btn{flex:1;height:46px;border-radius:10px;font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;border:1px solid var(--border)}
+.btn.ghost{background:transparent;color:var(--muted)}
+.btn.solid{background:linear-gradient(135deg,#8b7cf7,#6a5ae0);border:none;color:#fff}
+.btn.danger{background:var(--danger);border:none;color:#fff}
+.btn:disabled{opacity:.5}
+.modal p{font-size:14px;color:var(--muted);line-height:1.55;margin-top:6px}
+.modal p b{color:var(--text)}
+
+/* ===== toast ===== */
+#toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:#232838;border:1px solid var(--border);color:var(--text);padding:10px 18px;border-radius:12px;font-size:13px;opacity:0;pointer-events:none;transition:.25s;z-index:100;max-width:90vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+#toast.err{border-color:var(--danger);color:#ffb3bd}
+
+@media(max-width:420px){
+  .ctl{width:42px;height:42px}.ctl.main{width:54px;height:54px}
+  .src-name{font-size:13px}.src-path{font-size:10.5px}
+  .bottom-btn{font-size:13px;height:46px}
+  .chip-value{font-size:11.5px}
+  .icon-btn{width:30px;height:30px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <!-- TOP: player panel -->
+  <header class="player">
+    <div class="np">
+      <div class="np-disc" id="npDisc">🎵</div>
+      <div class="np-info">
+        <div class="np-title" id="npTitle">Not playing</div>
+        <div class="np-sub" id="npSub">Select a source below</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button class="ctl" id="btnPrev" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2.2v12H6zm4 6 8.5 6V6z"/></svg></button>
+      <button class="ctl main" id="btnPlay" aria-label="Play/Pause"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg></button>
+      <button class="ctl" id="btnNext" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M15.8 6H18v12h-2.2zM5.5 18 14 12 5.5 6z"/></svg></button>
+    </div>
+    <div class="vol">
+      <svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 4.5v-15L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1c3.4.8 6 3.9 6 7.7s-2.6 6.9-6 7.7v2.1c4.6-.8 8-4.8 8-9.8s-3.4-9-8-9.8z"/></svg>
+      <input type="range" id="volSlider" min="0" max="100" value="40"/>
+      <span class="vol-val" id="volVal">40%</span>
+    </div>
+    <div class="meta">
+      <div class="chip"><span class="chip-label">Source</span><span class="chip-value" id="chipSource">—</span></div>
+      <div class="chip"><span class="chip-label">Output device</span><span class="chip-value" id="chipDevice">—</span></div>
+    </div>
+  </header>
+
+  <!-- MIDDLE: sources (70%) + output devices (30%)
+       landscape/desktop: side by side (70% / 30% width)
+       phone portrait:    stacked (sources 70% height on top, devices 30% height below) -->
+  <main class="panels">
+    <section class="panel sources">
+      <div class="panel-head"><span>Sources</span><span id="srcCount">0</span></div>
+      <div class="panel-body" id="srcList"></div>
+    </section>
+    <section class="panel devices">
+      <div class="panel-head">
+        <span>Outputs</span>
+        <span class="head-right">
+          <span id="devCount">0</span>
+          <button class="head-btn" id="btnScan" aria-label="Scan for nearby Bluetooth devices" title="Scan for nearby Bluetooth devices">
+            <svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+          </button>
+        </span>
+      </div>
+      <div class="panel-body" id="devList"></div>
+    </section>
+  </main>
+
+  <!-- BOTTOM: actions -->
+  <footer class="bottom">
+    <button class="bottom-btn primary" id="btnAddSource">＋ Add source</button>
+    <button class="bottom-btn" id="btnRefresh">⟳ Refresh devices</button>
+  </footer>
+</div>
+
+<!-- add/edit source modal -->
+<div class="overlay" id="srcModal">
+  <div class="modal">
+    <h3 id="srcModalTitle">Add source</h3>
+    <label for="srcName">Name</label>
+    <input id="srcName" type="text" placeholder="e.g. Lounge FM" autocomplete="off"/>
+    <label for="srcPath">Link or local path (stream URL, folder, .m3u file)</label>
+    <input id="srcPath" type="text" placeholder="https://stream.example.com/radio  •  /home/user/Music  •  /music/list.m3u" autocomplete="off"/>
+    <div class="modal-actions">
+      <button class="btn ghost" id="srcCancel">Cancel</button>
+      <button class="btn solid" id="srcSave">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- bluetooth pairing modal -->
+<div class="overlay" id="pairModal">
+  <div class="modal">
+    <h3>Bluetooth device</h3>
+    <p id="pairText"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="pairCancel">Cancel</button>
+      <button class="btn solid" id="pairBtn">Pair &amp; connect</button>
+    </div>
+  </div>
+</div>
+
+<!-- delete confirm modal -->
+<div class="overlay" id="confirmModal">
+  <div class="modal">
+    <h3>Delete source</h3>
+    <p id="confirmText"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="confirmNo">Cancel</button>
+      <button class="btn danger" id="confirmYes">Delete</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = null, volLock = false, editIndex = -1, pairDev = null, delIndex = -1;
+
+const ICON = {
+  play : '<svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><path d="M6.5 5h3.5v14H6.5zM14 5h3.5v14H14z"/></svg>',
+  edit : '<svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>',
+  del  : '<svg viewBox="0 0 24 24"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>'
+};
+const SCAN_ICON = '<svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>';
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function isLocal(p){return !/^(https?|rtsp|rtmp|mms|srt|udp|rtp):\/\//i.test(String(p||'').trim());}
+function currentSource(){const c=state.config;return (c.sources||[])[c.current_source]||null;}
+function deviceLabel(name){const d=(state.devices||[]).find(x=>x.name===name);return d?d.label:(!name||name==='auto'?'System default':name);}
+
+let toastT;
+function toast(msg,isErr){const t=$('toast');t.textContent=msg;t.className=isErr?'show err':'show';clearTimeout(toastT);toastT=setTimeout(()=>{t.className='';},2800);}
+
+async function post(url,body){
+  try{
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+    const j=await r.json();
+    if(j&&j.config){state=j;render();}
+    if(j&&j.error)toast(j.error,true);
+    return j||{};
+  }catch(e){toast('Server connection error',true);return{};}
+}
+async function refresh(){
+  try{const r=await fetch('/api/state');state=await r.json();render();}catch(e){}
+}
+
+/* ---------- rendering ---------- */
+function render(){
+  if(!state||!state.config)return;
+  const p=state.player||{},c=state.config,src=currentSource();
+
+  $('npTitle').textContent = p.title || (src?src.name:'Nothing selected');
+  let sub='Not playing';
+  if(p.active){
+    sub = p.paused?'Paused':'Playing';
+    if(p.local&&p.count>1) sub += ' · track '+(p.pos+1)+'/'+p.count;
+    if(src) sub += ' · '+src.name;
+  }else if(src){
+    sub = isLocal(src.path)?'Local source · press play':'Stream · press play';
+  }
+  $('npSub').textContent = sub;
+
+  $('btnPlay').innerHTML = (p.active&&!p.paused)?ICON.pause:ICON.play;
+  $('npDisc').classList.toggle('spinning',!!(p.active&&!p.paused));
+  $('btnPrev').classList.toggle('hidden',!p.local);
+  $('btnNext').classList.toggle('hidden',!p.local);
+
+  if(!volLock){
+    $('volSlider').value=c.volume_level;
+    $('volSlider').style.setProperty('--fill',c.volume_level+'%');
+  }
+  $('volVal').textContent=c.volume_level+'%';
+
+  $('chipSource').textContent = src?src.name:'—';
+  $('chipDevice').textContent = deviceLabel(c.output_device||'auto');
+
+  renderSources();
+  renderDevices();
+}
+
+function renderSources(){
+  const el=$('srcList'),c=state.config,list=c.sources||[];
+  $('srcCount').textContent=list.length;
+  if(!list.length){el.innerHTML='<div class="empty">No sources yet.<br/>Tap “＋ Add source” below.</div>';return;}
+  el.innerHTML=list.map((s,i)=>{
+    const active=i===c.current_source;
+    const onAir=active&&state.player&&state.player.active;
+    let badge='<span class="badge">'+(isLocal(s.path)?'local':'stream')+'</span>';
+    if(onAir)badge='<span class="badge live">● on air</span>';
+    return '<div class="src-item'+(active?' active':'')+'" data-i="'+i+'">'+
+      '<div class="src-info">'+
+        '<div class="src-name">'+esc(s.name||'(unnamed)')+' '+badge+'</div>'+
+        '<div class="src-path" title="'+esc(s.path)+'">'+esc(s.path)+'</div>'+
+      '</div>'+
+      '<div class="src-actions">'+
+        '<button class="icon-btn edit" data-act="edit" aria-label="Edit">'+ICON.edit+'</button>'+
+        '<button class="icon-btn del" data-act="del" aria-label="Delete">'+ICON.del+'</button>'+
+      '</div></div>';
+  }).join('');
+}
+
+function renderDevices(){
+  const el=$('devList'),devs=state.devices||[];
+  $('devCount').textContent=devs.length;
+  if(!devs.length){el.innerHTML='<div class="empty">No output devices detected.</div>';return;}
+  const cur=state.config.output_device||'auto';
+  el.innerHTML=devs.map((d,i)=>{
+    let badges='<span class="badge'+(d.type==='bluetooth'?' bt':'')+'">'+(d.type==='bluetooth'?'Bluetooth':'System')+'</span>';
+    if(d.type==='bluetooth'){
+      if(d.connected)      badges+='<span class="badge live">connected</span>';
+      else if(d.paired)    badges+='<span class="badge off">not connected</span>';
+      else                 badges+='<span class="badge new">new · not paired</span>';
+    }
+    return '<div class="dev-item'+(d.name===cur?' active':'')+'" data-i="'+i+'">'+
+      '<div class="dev-name">'+esc(d.label)+'</div>'+
+      '<div class="dev-type">'+badges+'</div></div>';
+  }).join('');
+}
+
+/* ---------- interactions ---------- */
+$('srcList').addEventListener('click',e=>{
+  const btn=e.target.closest('[data-act]');
+  const item=e.target.closest('.src-item');
+  if(!item)return;
+  const i=+item.dataset.i;
+  if(btn&&btn.dataset.act==='edit'){openSourceModal(i);return;}
+  if(btn&&btn.dataset.act==='del'){confirmDelete(i);return;}
+  post('/api/select-source',{index:i});
+});
+
+$('devList').addEventListener('click',e=>{
+  const item=e.target.closest('.dev-item');
+  if(!item)return;
+  const d=(state.devices||[])[+item.dataset.i];
+  if(!d)return;
+  if(d.type==='bluetooth'&&!d.connected){openPairModal(d);return;}
+  post('/api/select-device',{name:d.name});
+});
+
+$('btnPlay').onclick =()=>post('/api/player',{action:'toggle'});
+$('btnPrev').onclick =()=>post('/api/player',{action:'prev'});
+$('btnNext').onclick =()=>post('/api/player',{action:'next'});
+
+const vol=$('volSlider');
+vol.addEventListener('input',()=>{
+  volLock=true;
+  vol.style.setProperty('--fill',vol.value+'%');
+  $('volVal').textContent=vol.value+'%';
+});
+vol.addEventListener('change',async()=>{
+  await post('/api/volume',{level:+vol.value});
+  volLock=false;
+});
+
+$('btnRefresh').onclick=async()=>{
+  const b=$('btnRefresh');
+  b.innerHTML='<span class="spin">⟳</span> Scanning…';
+  b.disabled=true;
+  await post('/api/refresh-devices',{});
+  b.disabled=false;
+  b.innerHTML='⟳ Refresh devices';
+  toast('Audio devices updated');
+};
+
+/* bluetooth discovery scan (finds UNKNOWN nearby devices) */
+$('btnScan').onclick=async()=>{
+  const b=$('btnScan');
+  if(b.disabled)return;
+  b.disabled=true;
+  b.innerHTML='<span class="spin">'+SCAN_ICON+'</span>';
+  toast('Scanning for nearby Bluetooth devices… (≈12s)');
+  const before=new Set((state.devices||[]).filter(d=>d.type==='bluetooth').map(d=>d.mac));
+  const r=await post('/api/bluetooth/scan',{seconds:12});
+  b.disabled=false;
+  b.innerHTML=SCAN_ICON;
+  if(!r.error){
+    const found=(r.devices||[]).filter(d=>d.type==='bluetooth'&&!before.has(d.mac));
+    toast(found.length?('Scan complete — '+found.length+' new device'+(found.length>1?'s':'')+' found'):'Scan complete — no new devices found');
+  }
+  refresh();
+};
+
+/* add / edit source modal */
+function openSourceModal(i){
+  editIndex=(i==null?-1:i);
+  $('srcModalTitle').textContent=editIndex>=0?'Edit source':'Add source';
+  if(editIndex>=0){
+    const s=state.config.sources[editIndex];
+    $('srcName').value=s.name||'';
+    $('srcPath').value=s.path||'';
+  }else{
+    $('srcName').value='';$('srcPath').value='';
+  }
+  $('srcModal').classList.add('open');
+  setTimeout(()=>$('srcName').focus(),250);
+}
+$('btnAddSource').onclick=()=>openSourceModal(null);
+$('srcCancel').onclick=()=>$('srcModal').classList.remove('open');
+$('srcSave').onclick=async()=>{
+  const name=$('srcName').value.trim(),path=$('srcPath').value.trim();
+  if(!path){toast('Enter a link or local path',true);return;}
+  const r=await post('/api/save-source',{index:editIndex,name:name||path,path:path});
+  if(!r.error)$('srcModal').classList.remove('open');
+};
+
+/* bluetooth pair modal */
+function openPairModal(d){
+  pairDev=d;
+  $('pairText').innerHTML = d.paired
+    ? 'Device <b>'+esc(d.label)+' ('+esc(d.mac)+')</b> is paired but not connected. Connect it now?'
+    : 'Device <b>'+esc(d.label)+' ('+esc(d.mac)+')</b> was found by scan and is not paired yet. Pair and connect it now?';
+  $('pairBtn').textContent = d.paired ? 'Connect' : 'Pair & connect';
+  const b=$('pairBtn');
+  b.disabled=false;
+  $('pairModal').classList.add('open');
+}
+$('pairCancel').onclick=()=>$('pairModal').classList.remove('open');
+$('pairBtn').onclick=async()=>{
+  const b=$('pairBtn');
+  b.disabled=true;b.innerHTML='<span class="spin">⟳</span> Working…';
+  const r=await post('/api/pair-bluetooth',{mac:pairDev.mac});
+  $('pairModal').classList.remove('open');
+  if(!r.error)toast('Bluetooth device connected');
+};
+
+/* delete confirm modal */
+function confirmDelete(i){
+  delIndex=i;
+  const s=state.config.sources[i];
+  $('confirmText').innerHTML='Delete source <b>'+esc(s.name||s.path)+'</b>?';
+  $('confirmModal').classList.add('open');
+}
+$('confirmNo').onclick=()=>$('confirmModal').classList.remove('open');
+$('confirmYes').onclick=()=>{
+  $('confirmModal').classList.remove('open');
+  post('/api/delete-source',{index:delIndex});
+};
+
+/* close modals on overlay click / ESC */
+document.querySelectorAll('.overlay').forEach(o=>o.addEventListener('click',e=>{if(e.target===o)o.classList.remove('open');}));
+document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelectorAll('.overlay.open').forEach(o=>o.classList.remove('open'));});
+
+refresh();
+setInterval(refresh,1500);
+</script>
+</body>
+</html>
+```
+
+### USER
+ pactl version lower than 15.0(ubuntu 20.04 has only pactl version 13.99) is not take -f json/text params. Comand pactl list sinks output is:
+ Sink #0
+        State: SUSPENDED
+        Name: auto_null
+        Description: Dummy Output
+        Driver: module-null-sink.c
+        Sample Specification: s16le 2ch 44100Hz
+        Channel Map: front-left,front-right
+        Owner Module: 10
+        Mute: no
+        Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+                balance 0.00
+        Base Volume: 65536 / 100% / 0.00 dB
+        Monitor Source: auto_null.monitor
+        Latency: 0 usec, configured 0 usec
+        Flags: DECIBEL_VOLUME LATENCY SET_FORMATS 
+        Properties:
+                device.description = "Dummy Output"
+                device.class = "abstract"
+                device.icon_name = "audio-card"
+        Formats:
+                pcm
+add checking pactl version and if it is lower than 15 create function that parse sinks from text output
+
+### ASSISTANT
+```go
+// devices.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Device struct {
+	Name      string `json:"name"`      // mpv/pulseaudio sink name (or synthesized for unconnected BT)
+	Label     string `json:"label"`     // human readable name
+	Type      string `json:"type"`      // "system" | "bluetooth"
+	MAC       string `json:"mac"`       // bluetooth MAC when known
+	Connected bool   `json:"connected"` // bluetooth: audio sink currently exists
+	Paired    bool   `json:"paired"`    // bluetooth: already paired (false = discovered by scan, needs pairing)
+}
+
+var (
+	scanMu sync.Mutex // only one bluetooth discovery at a time
+
+	// cache of devices discovered by the latest bluetooth scan.
+	// Needed because some bluez versions do not immediately list
+	// freshly discovered (unknown) devices in `bluetoothctl devices`.
+	lastScanMu   sync.Mutex
+	lastScan     map[string]string // mac -> name
+	lastScanTime time.Time
+
+	// cached pactl major version (-1 = unknown, detected once)
+	pactlVerOnce sync.Once
+	pactlVer     int
+)
+
+const lastScanTTL = 10 * time.Minute
+
+func runCmd(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+/* ---------------- pactl version & sink listing ---------------- */
+
+// pactlMajorVersion returns the major version of pactl
+// (e.g. 13 for "pactl 13.99.0", 15 for "pactl 15.0").
+// Returns -1 if pactl is missing or the version cannot be parsed.
+func pactlMajorVersion() int {
+	out, err := runCmd(5*time.Second, "pactl", "--version")
+	if err != nil {
+		return -1
+	}
+	// typical output: "pactl 13.99.0"
+	f := strings.Fields(out)
+	if len(f) < 2 {
+		return -1
+	}
+	majorStr := strings.SplitN(f[len(f)-1], ".", 2)[0]
+	major, err := strconv.Atoi(majorStr)
+	if err != nil {
+		return -1
+	}
+	return major
+}
+
+func pactlVersionCached() int {
+	pactlVerOnce.Do(func() {
+		pactlVer = pactlMajorVersion()
+		if pactlVer >= 0 {
+			log.Printf("detected pactl version major: %d", pactlVer)
+		} else {
+			log.Printf("pactl version unknown or pactl not installed")
+		}
+	})
+	return pactlVer
+}
+
+// sinkInfo is a minimal, version-independent sink representation.
+type sinkInfo struct {
+	Name        string
+	Description string
+}
+
+// pactlSink is the JSON structure returned by "pactl -f json list sinks" (pactl >= 15.0).
+type pactlSink struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// listSinks returns all audio output sinks.
+// pactl >= 15.0: JSON output ("pactl -f json list sinks").
+// pactl <  15.0 (e.g. 13.99 on Ubuntu 20.04): plain text output
+// ("pactl list sinks") parsed line by line.
+func listSinks() []sinkInfo {
+	ver := pactlVersionCached()
+
+	// JSON is supported starting from pactl 15.0; also try it when version is unknown.
+	if ver >= 15 || ver == -1 {
+		if out, err := runCmd(5*time.Second, "pactl", "-f", "json", "list", "sinks"); err == nil && strings.HasPrefix(out, "[") {
+			var sinks []pactlSink
+			if json.Unmarshal([]byte(out), &sinks) == nil {
+				res := make([]sinkInfo, 0, len(sinks))
+				for _, s := range sinks {
+					if s.Name != "" {
+						res = append(res, sinkInfo{Name: s.Name, Description: s.Description})
+					}
+				}
+				return res
+			}
+		}
+	}
+
+	// Fallback for old pactl (< 15.0) or failed JSON: parse text output.
+	if out, err := runCmd(5*time.Second, "pactl", "list", "sinks"); err == nil {
+		return parseSinksText(out)
+	}
+	return nil
+}
+
+// parseSinksText parses the classic text output of "pactl list sinks":
+//
+//	Sink #0
+//	        State: SUSPENDED
+//	        Name: auto_null
+//	        Description: Dummy Output
+//	        ...
+func parseSinksText(out string) []sinkInfo {
+	var res []sinkInfo
+	var cur *sinkInfo
+	for _, line := range strings.Split(out, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "Sink #") {
+			if cur != nil && cur.Name != "" {
+				res = append(res, *cur)
+			}
+			cur = &sinkInfo{}
+			continue
+		}
+		if cur == nil {
+			// some pactl builds don't print "Sink #" headers — start on first "Name:"
+			if strings.HasPrefix(t, "Name: ") {
+				cur = &sinkInfo{}
+			} else {
+				continue
+			}
+		}
+		if strings.HasPrefix(t, "Name: ") {
+			if cur.Name != "" {
+				// next sink started without a "Sink #" header
+				res = append(res, *cur)
+				cur = &sinkInfo{}
+			}
+			cur.Name = strings.TrimSpace(strings.TrimPrefix(t, "Name: "))
+		} else if strings.HasPrefix(t, "Description: ") {
+			cur.Description = strings.TrimSpace(strings.TrimPrefix(t, "Description: "))
+		}
+	}
+	if cur != nil && cur.Name != "" {
+		res = append(res, *cur)
+	}
+	return res
+}
+
+/* ---------------- bluetooth helpers ---------------- */
+
+// parseBTDeviceLines parses bluetoothctl output lines like:
+//
+//	Device AA:BB:CC:DD:EE:FF Some Name          (from `bluetoothctl devices`)
+//	[NEW] Device AA:BB:CC:DD:EE:FF Some Name    (from live discovery output)
+//
+// and returns mac -> name. Lines like "[CHG] Device ... RSSI: -60" are ignored.
+func parseBTDeviceLines(out string) map[string]string {
+	res := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[NEW] Device ") {
+			line = strings.TrimPrefix(line, "[NEW] ")
+		}
+		if !strings.HasPrefix(line, "Device ") {
+			continue
+		}
+		rest := strings.TrimPrefix(line, "Device ")
+		sp := strings.SplitN(rest, " ", 2)
+		if len(sp) < 2 {
+			continue
+		}
+		mac := sp[0]
+		if len(mac) != 17 || strings.Count(mac, ":") != 5 {
+			continue
+		}
+		name := strings.TrimSpace(sp[1])
+		if name == "" {
+			continue
+		}
+		res[mac] = name
+	}
+	return res
+}
+
+// storeScanResults remembers devices discovered during a scan.
+func storeScanResults(found map[string]string) {
+	if len(found) == 0 {
+		return
+	}
+	lastScanMu.Lock()
+	defer lastScanMu.Unlock()
+	if lastScan == nil {
+		lastScan = map[string]string{}
+	}
+	for mac, name := range found {
+		lastScan[mac] = name
+	}
+	lastScanTime = time.Now()
+}
+
+// recentScanResults returns the cached discovery results (if not older than TTL).
+func recentScanResults() map[string]string {
+	lastScanMu.Lock()
+	defer lastScanMu.Unlock()
+	out := map[string]string{}
+	if lastScanTime.IsZero() || time.Since(lastScanTime) > lastScanTTL {
+		return out
+	}
+	for k, v := range lastScan {
+		out[k] = v
+	}
+	return out
+}
+
+// pairedBluetoothMacs returns the set of currently paired MAC addresses.
+func pairedBluetoothMacs() map[string]bool {
+	paired := map[string]bool{}
+	if out, err := runCmd(5*time.Second, "bluetoothctl", "devices", "Paired"); err == nil {
+		for mac := range parseBTDeviceLines(out) {
+			paired[mac] = true
+		}
+	}
+	if len(paired) == 0 {
+		// older bluez versions use "paired-devices"
+		if out, err := runCmd(5*time.Second, "bluetoothctl", "paired-devices"); err == nil {
+			for mac := range parseBTDeviceLines(out) {
+				paired[mac] = true
+			}
+		}
+	}
+	return paired
+}
+
+/* ---------------- device detection ---------------- */
+
+// detectDevices scans audio outputs (pactl sinks, JSON or text depending on
+// pactl version) and bluetooth audio devices: paired/known ones AND unknown
+// ones discovered by the latest scan (scanBluetooth fills the lastScan cache;
+// rescanDevices(scanSeconds>0) runs discovery automatically before detection).
+func detectDevices() []Device {
+	devs := []Device{{Name: "auto", Label: "System default", Type: "system", Connected: true, Paired: true}}
+	btSinks := map[string]bool{} // MAC_with_underscores -> sink exists
+
+	// 1) PulseAudio sinks (system + currently connected bluetooth),
+	//    via JSON (pactl >= 15) or text output (pactl < 15, e.g. Ubuntu 20.04)
+	for _, s := range listSinks() {
+		if s.Name == "" {
+			continue
+		}
+		isBT := strings.Contains(s.Name, "bluez")
+		label := s.Description
+		if label == "" {
+			label = s.Name
+		}
+		typ := "system"
+		mac := ""
+		if isBT {
+			typ = "bluetooth"
+			// sink names look like: bluez_sink.XX_XX_XX_XX_XX_XX.a2dp_sink
+			parts := strings.Split(s.Name, ".")
+			if len(parts) >= 2 {
+				btSinks[parts[1]] = true
+				mac = strings.ReplaceAll(parts[1], "_", ":")
+			}
+		}
+		devs = append(devs, Device{Name: s.Name, Label: label, Type: typ, MAC: mac, Connected: true, Paired: true})
+	}
+
+	paired := pairedBluetoothMacs()
+
+	// 2) All known bluetooth devices (paired + cached by bluez)
+	known := map[string]bool{}
+	if out, err := runCmd(5*time.Second, "bluetoothctl", "devices"); err == nil {
+		for mac, name := range parseBTDeviceLines(out) {
+			known[mac] = true
+			macUs := strings.ReplaceAll(mac, ":", "_")
+			if btSinks[macUs] {
+				// sink already listed — enrich it with MAC / paired flag
+				for i := range devs {
+					if devs[i].Type == "bluetooth" && strings.Contains(devs[i].Name, macUs) {
+						if devs[i].MAC == "" {
+							devs[i].MAC = mac
+						}
+						devs[i].Paired = true
+					}
+				}
+				continue
+			}
+			devs = append(devs, Device{
+				Name:      "bluez_sink." + macUs + ".a2dp_sink",
+				Label:     name,
+				Type:      "bluetooth",
+				MAC:       mac,
+				Connected: false,
+				Paired:    paired[mac],
+			})
+		}
+	}
+
+	// 3) UNKNOWN devices discovered by the latest scan that bluez
+	//    does not (yet) report in `bluetoothctl devices`
+	for mac, name := range recentScanResults() {
+		if known[mac] {
+			continue // already listed above with authoritative data
+		}
+		macUs := strings.ReplaceAll(mac, ":", "_")
+		if btSinks[macUs] {
+			continue // already connected as an audio sink
+		}
+		known[mac] = true
+		devs = append(devs, Device{
+			Name:      "bluez_sink." + macUs + ".a2dp_sink",
+			Label:     name,
+			Type:      "bluetooth",
+			MAC:       mac,
+			Connected: false,
+			Paired:    paired[mac],
+		})
+	}
+
+	// stable, readable order: system sinks first, then bluetooth, alphabetical
+	tail := devs[1:]
+	sort.SliceStable(tail, func(i, j int) bool {
+		if tail[i].Type != tail[j].Type {
+			return tail[i].Type == "system"
+		}
+		return tail[i].Label < tail[j].Label
+	})
+	return devs
+}
+
+// rescanDevices re-detects all audio outputs and bluetooth devices.
+// If scanSeconds > 0 it FIRST runs a bluetooth discovery scan, so that
+// unknown nearby devices are found and added to the list as well.
+func rescanDevices(scanSeconds int) []Device {
+	if scanSeconds > 0 {
+		if err := scanBluetooth(scanSeconds); err != nil {
+			log.Printf("bluetooth scan: %v", err)
+		}
+	}
+	devs := detectDevices()
+	devMu.Lock()
+	devCache = devs
+	devMu.Unlock()
+	return devs
+}
+
+// scanBluetooth runs discovery so that UNKNOWN nearby bluetooth devices
+// become visible. Discovered devices are parsed from the scan output and
+// cached (lastScan), so detectDevices() lists them even before bluez adds
+// them to its own device cache. They can then be paired via pairBluetooth().
+func scanBluetooth(seconds int) error {
+	if !scanMu.TryLock() {
+		return fmt.Errorf("bluetooth scan is already in progress")
+	}
+	defer scanMu.Unlock()
+
+	if _, err := exec.LookPath("bluetoothctl"); err != nil {
+		return fmt.Errorf("bluetoothctl not found — install bluez")
+	}
+	if seconds < 3 {
+		seconds = 3
+	}
+	if seconds > 30 {
+		seconds = 30
+	}
+
+	runCmd(5*time.Second, "bluetoothctl", "power", "on")
+
+	// Preferred: one-shot timed scan (bluez >= 5.55):
+	//   bluetoothctl --timeout N scan on
+	// Its stdout contains "[NEW] Device <mac> <name>" lines for every
+	// discovered (including unknown/unpaired) device.
+	start := time.Now()
+	out, err := runCmd(time.Duration(seconds+8)*time.Second, "bluetoothctl", "--timeout", strconv.Itoa(seconds), "scan", "on")
+	if err == nil || time.Since(start) >= time.Duration(seconds)*time.Second/2 {
+		// scan actually ran for (at least) the discovery window — success
+		storeScanResults(parseBTDeviceLines(out))
+		return nil
+	}
+
+	// Fallback for older bluez (e.g. Ubuntu 20.04 / bluez 5.53 without --timeout):
+	// start discovery, wait, stop it. Discovered devices get cached by bluez
+	// and show up in `bluetoothctl devices`.
+	if _, err := runCmd(5*time.Second, "bluetoothctl", "scan", "on"); err != nil {
+		return fmt.Errorf("bluetooth scan failed: %v", err)
+	}
+	time.Sleep(time.Duration(seconds) * time.Second)
+	runCmd(5*time.Second, "bluetoothctl", "scan", "off")
+	return nil
+}
+
+// pairBluetooth pairs, trusts and connects a bluetooth audio device
+// (works for both already-paired and freshly discovered unknown devices),
+// then waits for its audio sink to appear. Sink existence is checked via
+// listSinks(), so it works with both new (JSON) and old (text) pactl.
+func pairBluetooth(mac string) error {
+	if _, err := exec.LookPath("bluetoothctl"); err != nil {
+		return fmt.Errorf("bluetoothctl not found — install bluez")
+	}
+	runCmd(5*time.Second, "bluetoothctl", "power", "on")
+	runCmd(25*time.Second, "bluetoothctl", "pair", mac) // may already be paired — best effort
+	runCmd(5*time.Second, "bluetoothctl", "trust", mac)
+	if out, err := runCmd(20*time.Second, "bluetoothctl", "connect", mac); err != nil {
+		return fmt.Errorf("bluetooth connect failed: %v (%s)", err, out)
+	}
+	macUs := strings.ReplaceAll(mac, ":", "_")
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, s := range listSinks() {
+			if strings.Contains(s.Name, macUs) {
+				return nil
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return fmt.Errorf("device connected, but audio sink did not appear yet")
+}
+```
